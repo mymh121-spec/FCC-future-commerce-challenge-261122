@@ -19,7 +19,9 @@ from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 
-EBAY_COUNTRIES = ("US", "DE", "FR", "GB", "IT", "ES")
+EBAY_DOMAINS = {"US": "ebay.com", "DE": "ebay.de", "FR": "ebay.fr", "GB": "ebay.co.uk",
+                "IT": "ebay.it", "ES": "ebay.es"}
+EBAY_COUNTRIES = tuple(EBAY_DOMAINS)
 
 
 def credential(name):
@@ -153,6 +155,114 @@ def title_matches(title, keyword):
 NIKE_STYLE = re.compile(r"\b[A-Z0-9]{2}\d{4}-\d{3}\b", re.I)
 
 
+def danawa_products(keyword, limit):
+    """다나와 검색 페이지가 공개한 상품 목록에서 상세 페이지를 찾는다."""
+    url = "https://search.danawa.com/?" + urlencode({"query": keyword})
+    with urlopen(url, timeout=12) as response:
+        page = response.read().decode("utf-8")
+    items = []
+    for block in re.findall(r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>', page, re.S | re.I):
+        listing = json.loads(block)
+        if not isinstance(listing, dict) or listing.get("@type") != "ItemList":
+            continue
+        for entry in listing.get("itemListElement", []):
+            title = entry.get("name", "")
+            link = entry.get("url", "")
+            if urlsplit(link).netloc != "prod.danawa.com" or not link.startswith("https://"):
+                continue
+            if title_matches(title, keyword):
+                row = offer(title, link, None, None, "unverified")
+                row.update(market="KR", seller="다나와 가격비교", source="danawa")
+                items.append(row)
+        break
+    return items[:limit]
+
+
+SAMSUNG_MARKETS = {
+    "US": ("us", "USD"), "GB": ("uk", "GBP"), "DE": ("de", "EUR"), "FR": ("fr", "EUR"),
+    "ES": ("es", "EUR"), "IT": ("it", "EUR"), "AU": ("au", "AUD"), "TW": ("tw", "TWD"),
+    "JP": ("jp", "JPY"), "CN": ("cn", "CNY"), "KR": ("sec", "KRW"),
+}
+
+
+def samsung_page(url):
+    request = Request(url, headers={"User-Agent": "FCC-catalog/1.0", "Accept": "text/html"})
+    with urlopen(request, timeout=12) as response:
+        return response.read().decode("utf-8")
+
+
+def galaxy_terms(text):
+    text = unicodedata.normalize("NFKC", text).casefold()
+    for alias, term in (("삼성전자", ""), ("삼성", ""), ("samsung", ""), ("갤럭시", "galaxy "),
+                        ("울트라", " ultra"), ("플러스", "+"), ("plus", "+")):
+        text = text.replace(alias, term)
+    return text
+
+
+def samsung_products(country, keyword, series, limit):
+    region, currency = SAMSUNG_MARKETS[country]
+    canonical = f"https://www.samsung.com/{region}"
+    site = "https://www.samsung.com.cn" if country == "CN" else canonical
+    query = galaxy_terms(keyword)
+    if series == "s26":
+        slugs = ["galaxy-s26-ultra"] if "ultra" in query else ["galaxy-s26", "galaxy-s26-ultra"]
+    else:
+        catalog = samsung_page(site + "/smartphones/")
+        slugs = sorted({slug for slug in re.findall(r'href="/jp/smartphones/(galaxy-[a-z0-9-]+)/buy/"', catalog)
+                        if series in slug.split("-")})
+    tokens = re.findall(r"[^\W_]+|[+]", query)
+    models = {}
+    errors = []
+    for slug in slugs:
+        path = f"/smartphones/{slug}/buy/"
+        try:
+            page = samsung_page(site + path)
+        except SEARCH_ERRORS as exc:
+            errors.append(str(exc))
+            continue
+        for script in re.findall(r'<script[^>]+type="application/ld\+json"[^>]*>(.*?)</script>', page, re.S):
+            try:
+                data = json.loads(script)
+            except ValueError:
+                continue
+            for group in data if isinstance(data, list) else [data]:
+                if not isinstance(group, dict):
+                    continue
+                for product in group.get("hasVariant", [group] if group.get("@type") == "Product" else []):
+                    listing = product.get("offers") or {}
+                    title = product.get("name", "")
+                    compact = re.sub(r"\s+", "", galaxy_terms(title))
+                    if not all(token in compact for token in tokens):
+                        continue
+                    link = listing.get("url") or product.get("@id", "")
+                    if link.startswith(canonical + path):
+                        link = site + link[len(canonical):]
+                    if not link.startswith(site + path):
+                        continue
+                    amount = str(listing.get("price", ""))
+                    price = (money(amount, currency) if listing.get("priceCurrency") == currency
+                             and re.fullmatch(r"\d+(?:\.\d+)?", amount) else None)
+                    stock = (listing.get("availability") or "").split("/")[-1]
+                    row = offer(title, link, price, None, "seller_check_required",
+                                kr_direct_shipping="not_applicable" if country == "KR" else "unverified")
+                    row.update(market=country, seller="Samsung", model_code=product.get("sku"),
+                               seller_availability=stock)
+                    # Compact titles can join the brand to the model number.
+                    model = re.search(series + r"(ultra|fe|\+)?", compact)
+                    family = model[0] if model else series
+                    storage = re.search(r"(\d+)\s*(gb|go|tb|to)\b", title, re.I)
+                    size = storage[0].casefold().replace(" ", "") if storage else title
+                    variants = models.setdefault(family, {})
+                    priority = (stock == "InStock", price is not None)
+                    if size not in variants or priority > variants[size][0]:
+                        variants[size] = (priority, row)
+    if not models and errors:
+        raise RuntimeError("; ".join(errors))
+    families = [[row for _, row in sorted(variants.values(), key=lambda entry: entry[0], reverse=True)]
+                for _, variants in sorted(models.items())]
+    return [row for group in zip_longest(*families) for row in group if row][:limit]
+
+
 def nike_query(keyword):
     term = unicodedata.normalize("NFKC", keyword).casefold()
     term = re.sub(r"\bnike\b", "나이키", term)
@@ -240,6 +350,9 @@ def storefront_search(market, keyword, limit):
     translations = {}
     korean = bool(re.search(r"[가-힣]", keyword))
     with ThreadPoolExecutor(max_workers=6) as pool:
+        series = re.search(r"(?<![a-z0-9])([sa]\d{2})(?!\d)", keyword, re.I)
+        samsung = {country: pool.submit(samsung_products, country, keyword, series[1].lower(), limit)
+                   for country in markets if series and (series[1].lower() == "s26" or country == "JP")}
         nike_term = nike_query(keyword) if "KR" in markets else None
         nike = pool.submit(nike_korea, nike_term, limit) if nike_term else None
         first = {seller: pool.submit(storefront_page, host, seller, keyword, limit, country)
@@ -281,11 +394,24 @@ def storefront_search(market, keyword, limit):
             except SEARCH_ERRORS as exc:
                 errors[seller] = str(exc)
 
+        for country, future in samsung.items():
+            try:
+                batches[f"Samsung {country}"] = future.result()
+            except SEARCH_ERRORS as exc:
+                errors[f"Samsung {country}"] = str(exc)
+
         if nike:
             try:
                 batches["나이키 코리아"] = nike.result()
             except SEARCH_ERRORS as exc:
                 errors["나이키 코리아"] = str(exc)
+
+    if "KR" in markets and not any(row.get("market") == "KR" for name, batch in batches.items()
+                                   if name != "Samsung KR" for row in batch):
+        try:
+            batches["다나와"] = danawa_products(keyword, limit)
+        except SEARCH_ERRORS as exc:
+            errors["다나와"] = str(exc)
 
     items = [row for group in zip_longest(*batches.values()) for row in group if row is not None]
     result = {"market": market, "destination_country": "KR", "errors": errors, "translated_queries": queries}
@@ -357,9 +483,10 @@ def ebay_money(amount):
 
 
 def ebay(country, keyword, limit, postal_code):
-    if not re.fullmatch(r"[0-9]{5}", postal_code or ""):
-        raise ValueError("eBay 조회에는 한국 우편번호 5자리가 필요합니다.")
-    credentials = credential("EBAY_CLIENT_ID") + ":" + credential("EBAY_CLIENT_SECRET")
+    try:
+        credentials = credential("EBAY_CLIENT_ID") + ":" + credential("EBAY_CLIENT_SECRET")
+    except ValueError as exc:
+        raise RuntimeError("FCC에서 eBay API 키를 읽을 수 없습니다. 앱 안에서 조회하려면 운영용 EBAY_CLIENT_ID와 EBAY_CLIENT_SECRET을 설정하세요.") from exc
     basic = base64.b64encode(credentials.encode()).decode()
     token = request_json(
         "https://api.ebay.com/identity/v1/oauth2/token",
@@ -384,8 +511,10 @@ def ebay(country, keyword, limit, postal_code):
         options = item.get("shippingOptions") or []
         cost = next((s["shippingCost"] for s in options if s.get("shippingCost")), {})
         price = item["price"]
-        offers.append(offer(item["title"], item["itemWebUrl"], ebay_money(price),
-                            ebay_money(cost), "destination_filter", country))
+        row = offer(item["title"], item["itemWebUrl"], ebay_money(price),
+                    ebay_money(cost), "destination_filter", country)
+        row.update(market=country, seller="eBay")
+        offers.append(row)
     return offers
 
 
@@ -454,21 +583,28 @@ def search(market, keyword, limit=5, postal_code=None):
     if not keyword.strip() or not 1 <= limit <= 30:
         raise ValueError("검색어와 1~30 사이의 조회 건수가 필요합니다.")
     if market in EBAY_COUNTRIES and postal_code is not None:
-        items = ebay(market, keyword, limit, postal_code)
-        result = {"market": market, "destination_country": "KR", "items": items}
+        if not re.fullmatch(r"[0-9]{5}", postal_code):
+            raise ValueError("eBay 조회에는 한국 우편번호 5자리가 필요합니다.")
+        result = {"market": market, "destination_country": "KR", "items": []}
+        term = keyword
+        try:
+            result["items"] = ebay(market, term, limit, postal_code)
+        except SEARCH_ERRORS as exc:
+            result["errors"] = {"eBay": str(exc)}
         korean = bool(re.search(r"[가-힣]", keyword))
-        if korean:
-            result["items"] = [row for row in items if title_matches(row["title"], keyword)]
-        if not result["items"] and korean:
-            language = MARKET_LANGUAGE.get(market, "EN")
+        if korean and result["items"]:
+            result["items"] = [row for row in result["items"] if title_matches(row["title"], keyword)]
+        if korean and not result["items"]:
             try:
-                translated = translate_keyword(keyword, language)
-                if translated.casefold() != keyword.casefold():
-                    result["translated_queries"] = {"eBay": {"language": language, "keyword": translated}}
-                    rows = ebay(market, translated, limit, postal_code)
-                    result["items"] = [row for row in rows if title_matches(row["title"], translated)]
+                term = translate_keyword(keyword, MARKET_LANGUAGE.get(market, "EN"))
+                if term.casefold() != keyword.casefold():
+                    result["translated_queries"] = {"eBay": {"language": MARKET_LANGUAGE.get(market, "EN"), "keyword": term}}
+                    if not result.get("errors"):
+                        rows = ebay(market, term, limit, postal_code)
+                        result["items"] = [row for row in rows if title_matches(row["title"], term)]
             except SEARCH_ERRORS as exc:
-                result["errors"] = {"eBay": str(exc)}
+                result.setdefault("errors", {})["eBay 재검색"] = str(exc)
+        result["browser_search"] = {"ebay": f"https://www.{EBAY_DOMAINS[market]}/sch/i.html?" + urlencode({"_nkw": term})}
         return result
     if market in ("ALL", "OVERSEAS") or market in STOREFRONTS:
         return storefront_search(market, keyword, limit)

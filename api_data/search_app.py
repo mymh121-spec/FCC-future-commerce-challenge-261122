@@ -69,27 +69,22 @@ def use_recording():
         st.session_state.voice_notice = "말소리를 인식하지 못했습니다. 다시 녹음하거나 검색어를 입력하세요."
 
 
-def account_panel(owner):
-    with st.sidebar:
-        prefs, ratings = buyer_server.memory(owner)
-        with st.expander("내 구매 선호"):
-            names = {"신발 사이즈 (mm)": "shoe_size_mm", "표시 선호 통화": "currency", "배송 우선순위": "priority"}
-            label = st.selectbox("저장할 항목", list(names))
-            field = names[label]
-            current = prefs.get(field)
-            st.caption(f"저장된 값  {current or '없음'}")
-            if field == "shoe_size_mm":
-                value = st.number_input("사이즈 (mm)", 100, 400, int(current) if current else None)
-            else:
-                options = buyer_server.CURRENCIES if field == "currency" else buyer_server.PRIORITIES
-                value = st.selectbox(label, options, index=options.index(current) if current in options else None)
-            if st.button("다음에도 사용", disabled=value is None):
-                buyer_server.set_preference(owner, field, value)
-                st.rerun()
-            if st.button("저장한 선호 삭제", disabled=current is None):
-                buyer_server.set_preference(owner, field, None)
-                st.rerun()
-    return ratings
+@st.dialog("구매 선호 설정")
+def purchase_settings(owner, prefs):
+    names = {"구매 우선순위": "priority", "선호 통화": "currency"}
+    label = st.selectbox("설정 항목", list(names))
+    field = names[label]
+    current = prefs.get(field)
+    options = buyer_server.CURRENCIES if field == "currency" else buyer_server.PRIORITIES
+    value = st.selectbox(label, options, index=options.index(current) if current in options else None)
+    if st.button("저장", disabled=value is None, type="primary"):
+        buyer_server.set_preference(owner, field, value)
+        st.rerun()
+    if st.button("저장한 값 삭제", disabled=current is None):
+        buyer_server.set_preference(owner, field, None)
+        st.rerun()
+    if st.button("검색으로 돌아가기"):
+        st.rerun()
 
 
 def feedback_form(owner, items, ratings, group):
@@ -112,6 +107,9 @@ def feedback_form(owner, items, ratings, group):
 
 def show_product(item):
     st.text(item["title"])
+    if item.get("source") == "danawa":
+        st.link_button("다나와에서 가격과 판매처 보기", item["url"])
+        return
     price = item.get("price")
     amount = f"상품 표시가 {price['amount']} {price['currency']}" if price else "가격 미확인"
     if price and item.get("price_basis") == "min_variant_price":
@@ -120,6 +118,9 @@ def show_product(item):
     freight = f"배송비 {shipping['amount']} {shipping['currency']}" if shipping else "배송비 미확인"
     details = [MARKETS.get(item.get("market")), item.get("seller"), item.get("model_code"),
                item.get("color"), amount, freight]
+    if "seller_availability" in item:
+        details.append({"InStock": "현지 재고 있음", "OutOfStock": "현지 품절", "PreOrder": "현지 예약 판매"}.get(
+            item["seller_availability"], "현지 재고 미확인"))
     if item.get("market") in ("AU", "TW"):
         details.append("법정통화 결제")
     if item.get("kr_direct_shipping") == "unverified":
@@ -155,7 +156,7 @@ def quote_panel(items, owner, group):
     products = {buyer_server.product_key(item): item for item in items if product_quotes.supports(item)}
     if not products:
         return
-    with st.expander("사이즈 선택 및 견적"):
+    with st.expander("상품 옵션 및 견적"):
         product = st.selectbox("견적 상품", list(products), key=f"quote_product_{group}",
                                format_func=lambda k: f"{products[k]['seller']} / {products[k]['title']} {products[k].get('model_code') or ''}")
         state_key = f"quote_preview_{group}"
@@ -173,7 +174,7 @@ def quote_panel(items, owner, group):
         if not state or state[0] != product:
             return
         _, options, revision = state
-        sku = st.selectbox("사이즈 또는 옵션", list(options), key=f"variant_{group}_{product}",
+        sku = st.selectbox("상품 옵션", list(options), key=f"variant_{group}_{product}",
                            format_func=lambda k: options[k]["option"])
         quote = options[sku] = product_quotes.station_delivery(products[product], options[sku])
         display_quote(quote)
@@ -234,8 +235,8 @@ def show_results(result, owner, ratings):
             st.warning(f"{source} 조회 실패: {error}")
     items = result["items"]
     pending = result.get("dispatch_unverified_items", [])
-    if not items and not pending:
-        st.info("표시할 상품이 없습니다.")
+    if not items and not pending and not result.get("errors"):
+        st.info("조회한 상품 목록에서 검색어와 일치하는 결과를 찾지 못했습니다.")
     if items and result["market"] == "CN":
         st.subheader("중국 본토 출고 확인")
 
@@ -252,6 +253,9 @@ def show_results(result, owner, ratings):
     quote_panel(items + pending, owner, result["market"])
     feedback_form(owner, items + pending, ratings, result["market"])
     links = result.get("browser_search", {})
+    if "ebay" in links:
+        st.link_button(f"{MARKETS[result['market']]} eBay에서 검색 열기", links["ebay"])
+        st.caption("한국 배송 가능 여부와 배송비는 eBay 상품 페이지에서 확인하세요.")
     for key, label in (("naver", "네이버에서 검색"), ("danawa", "다나와에서 검색")):
         if links.get(key):
             st.link_button(label, links[key])
@@ -267,7 +271,9 @@ def main():
         owner = "local-owner"
         try:
             buyer_server.initialize()
-            ratings = account_panel(owner)
+            prefs, ratings = buyer_server.memory(owner)
+            if st.sidebar.button("설정", icon=":material/settings:"):
+                purchase_settings(owner, prefs)
             quote_history(owner)
         except (OSError, sqlite3.Error):
             owner = None

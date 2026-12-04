@@ -74,11 +74,67 @@ class ProductSearchTests(unittest.TestCase):
     def test_domestic_english_search_hides_unrelated_product_on_nike_failure(self):
         rows = [{"title": "에스프레소 커피 부품"}]
         with patch.object(search_api, "storefront_page", return_value=(rows, {"KO"})), \
-                patch.object(search_api, "nike_korea", side_effect=TimeoutError("timeout")) as nike:
+                patch.object(search_api, "nike_korea", side_effect=TimeoutError("timeout")) as nike, \
+                patch.object(search_api, "danawa_products", return_value=[]):
             result = search_api.search("KR", "Nike Air Force 1")
         nike.assert_called_once_with("나이키 에어 포스 1", 5)
         self.assertEqual(result["items"], [])
         self.assertIn("나이키 코리아", result["errors"])
+
+    def test_galaxy_uses_domestic_comparison_catalog_when_stores_have_no_match(self):
+        link = "https://prod.danawa.com/info/?pcode=123"
+        entries = [{"name": "삼성전자 갤럭시S26 256GB", "url": link},
+                   {"name": "다른 휴대폰", "url": link}]
+        page = '<script type="application/ld+json">' + json.dumps(
+            {"@type": "ItemList", "itemListElement": entries}) + "</script>"
+        with patch.object(search_api, "samsung_products", return_value=[]), \
+                patch.object(search_api, "storefront_page", return_value=([], {"KO"})), \
+                patch.object(search_api, "urlopen", return_value=io.BytesIO(page.encode())):
+            result = search_api.search("KR", "갤럭시 s26")
+        self.assertEqual(result["errors"], {})
+        self.assertEqual([item["title"] for item in result["items"]], [entries[0]["name"]])
+        self.assertEqual(result["items"][0]["url"], link)
+
+    def test_ebay_missing_credentials_offers_translated_marketplace_link(self):
+        with patch.object(search_api, "credential", side_effect=ValueError("missing")), \
+                patch.object(search_api, "translate_keyword", return_value="Galaxy S26"):
+            result = search_api.search("GB", "갤럭시 s26", postal_code="04320")
+        self.assertIn("eBay", result["errors"])
+        self.assertEqual(result["items"], [])
+        self.assertEqual(result["browser_search"]["ebay"], "https://www.ebay.co.uk/sch/i.html?_nkw=Galaxy+S26")
+
+    def test_ebay_translation_failure_keeps_original_query(self):
+        with patch.object(search_api, "ebay", return_value=[]), \
+                patch.object(search_api, "translate_keyword", side_effect=TimeoutError("timeout")):
+            result = search_api.search("US", "갤럭시 s26", postal_code="04320")
+        self.assertIn("eBay 재검색", result["errors"])
+        self.assertIn(search_api.urlencode({"_nkw": "갤럭시 s26"}), result["browser_search"]["ebay"])
+
+    def test_japan_s26_search_uses_japanese_offer_and_keeps_shipping_unverified(self):
+        path = "/jp/smartphones/galaxy-s26/buy/"
+        url = "https://www.samsung.com" + path + "?SM-TEST"
+        listing = {"price": "120000", "priceCurrency": "JPY", "url": url,
+                   "availability": "https://schema.org/InStock"}
+        product = {"name": "Galaxy S26 256 GB｜12 GB Black", "sku": "SM-TEST", "offers": listing}
+        schema = [{"hasVariant": [{"name": "Galaxy S26 carrier option"}, product]}]
+        pages = ['<script type="application/ld+json">' + json.dumps(schema) + '</script>', ""]
+        with patch.object(search_api, "urlopen", side_effect=[io.BytesIO(s.encode()) for s in pages]), \
+                patch.object(search_api, "storefront_page", return_value=([], {"KO"})):
+            result = search_api.search("JP", "s26")
+        self.assertEqual(result["errors"], {})
+        item, = result["items"]
+        self.assertEqual((item["url"], item["price"]), (url, {"amount": "120000", "currency": "JPY"}))
+        self.assertEqual(item["kr_direct_shipping"], "unverified")
+
+    def test_samsung_us_reads_standalone_product_with_decimal_price(self):
+        url = "https://www.samsung.com/us/smartphones/galaxy-s26/buy/unlocked/"
+        product = {"@type": "Product", "name": "Galaxy S26 256GB", "sku": "SM-TEST",
+                   "offers": {"priceCurrency": "USD", "price": "750.99", "url": url,
+                              "availability": "https://schema.org/InStock"}}
+        page = '<script type="application/ld+json">' + json.dumps(product) + '</script>'
+        with patch.object(search_api, "samsung_page", side_effect=[page, TimeoutError("timeout")]):
+            item, = search_api.samsung_products("US", "갤럭시 s26", "s26", 5)
+        self.assertEqual((item["url"], item["price"]), (url, {"amount": "750.99", "currency": "USD"}))
 
     def test_expanding_abroad_only_calls_overseas_stores(self):
         shops = {"KR": {"local": "국내"}, "CN": {"abroad": "해외"}}
