@@ -61,6 +61,26 @@ python3 api_data/direct_shipping.py CN "볼펜"
 
 `price`에는 판매처가 제공하는 옵션 최저가와 통화 코드를 담는다. 검색 화면은 이 값을 그대로 표시한다.
 
+### 롤렉스 검색
+
+앱에서 기본 검색어 `롤렉스`로 검색하거나 `롤렉스 서브마리너`처럼 모델명을 덧붙인다. 미국과 유럽에서도 기본 검색은 eBay 키 없이 실행할 수 있다.
+
+| 구매 국가 | 검색 결과 |
+| --- | --- |
+| 한국 | 다나와의 상품별 가격비교 페이지로 연결한다. 기본 브랜드 검색에서는 호환 시계줄과 스트랩을 제외한다. |
+| 미국, 영국, 독일, 호주 | Grand Caliber, Trilogy Jewellers, Zeitauktion, Watch Vault에서 각각 조회한다. |
+| 일본, 프랑스, 이탈리아 | Time Anagram, Contre-Temps Paris, Grafica Oro에서 각각 조회한다. |
+| 중국, 대만, 스페인 | 2026-12-04에 세 지역 공식 카탈로그에서 공통으로 확인한 55개 모델을 검색한다. 모델별 공식 페이지로 연결하며 가격과 재고는 제공하지 않는다. [중국](https://www.rolex.cn/watches/find-rolex), [대만](https://www.rolex.com/zh-hant-tw/watches/find-rolex), [스페인](https://www.rolex.com/es-es/watches/find-rolex) |
+
+해외 7개 판매처는 Shopify Storefront API로 검색한다. 판매처가 현지 시장에서 주문 가능하다고 응답한 상품의 링크와 옵션 최저 표시가, 통화를 보여준다. 판매처에는 중고 시계도 있으며 한국 배송 가능 여부와 배송비는 각 상품 페이지에서 확인한다. [Shopify 상품 검색 명세](https://shopify.dev/docs/api/storefront/latest/queries/search)
+
+```sh
+python3 api_data/direct_shipping.py ALL "롤렉스" --limit 20
+python3 api_data/direct_shipping.py US "롤렉스 서브마리너"
+```
+
+다른 품목으로 확장할 때 검토할 후보는 Shopify Global Catalog MCP다. 요청에 에이전트 프로필을 포함해 여러 참여 상점의 상품을 한 번에 검색할 수 있다. 도입 시 구매자의 배송지와 실제 상품 출고지를 구분해 검증해야 한다. [Global Catalog 연동 문서](https://shopify.dev/docs/agents/catalog/global-catalog)
+
 ### 갤럭시 S26 검색
 
 한국, 미국, 일본, 중국, 독일, 프랑스, 영국, 이탈리아, 스페인, 호주, 대만에서 `갤럭시 s26`을 검색하면 해당 국가의 삼성 공식 구매 페이지를 함께 조회한다. 모델과 저장 용량별로 대표 옵션을 보여 주며 가격과 재고는 공식 페이지에 공개된 값으로 표시한다. 한국 직배송과 운임은 별도로 확인한다. 전체 국가에서도 같은 출처를 조회하며, 중국 공식몰 상품은 본토 출고 미확인 목록에 표시한다.

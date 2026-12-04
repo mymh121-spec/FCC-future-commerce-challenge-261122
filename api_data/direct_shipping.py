@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from html import unescape
 from http.client import HTTPException
 from itertools import zip_longest
+from pathlib import Path
 from time import time_ns
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
@@ -338,18 +339,98 @@ def translate_keyword(keyword, language):
     return translated
 
 
+WATCH_DEALERS = {
+    "US": ("grandcaliber.com", "Grand Caliber"), "GB": ("trilogyjewellers.com", "Trilogy Jewellers"),
+    "DE": ("www.zeitauktion.com", "Zeitauktion"), "AU": ("www.watchvault.com.au", "Watch Vault"),
+    "JP": ("timeanagram.com", "Time Anagram"), "FR": ("contretempsparis.com", "Contre-Temps Paris"),
+    "IT": ("www.graficaoro.com", "Grafica Oro"),
+}
+ROLEX_CATALOGS = {
+    "CN": "https://www.rolex.cn", "ES": "https://www.rolex.com/es-es",
+    "TW": "https://www.rolex.com/zh-hant-tw",
+}
+ROLEX_NAMES = re.compile(r"롤렉스|로렉스|ロレックス|勞力士|劳力士|\brolex\b", re.I)
+WATCH_FAMILIES = {"서브마리너": "Submariner", "데이저스트": "Datejust", "데이토나": "Daytona",
+                  "데이데이트": "Day-Date", "익스플로러": "Explorer", "오이스터 퍼페츄얼": "Oyster Perpetual"}
+WATCH_QUERY = """
+query Watches($q: String!, $n: Int!, $country: CountryCode!) @inContext(country: $country) {
+  search(query: $q, first: $n, types: [PRODUCT], unavailableProducts: HIDE) {
+    nodes { ... on Product {
+      title vendor onlineStoreUrl availableForSale priceRange { minVariantPrice { amount currencyCode } }
+    } }
+  }
+}
+"""
+
+
+def watch_query(text):
+    normalized = ROLEX_NAMES.sub(" Rolex ", unicodedata.normalize("NFKC", text))
+    for local, english in WATCH_FAMILIES.items():
+        normalized = normalized.replace(local, " " + english + " ")
+    normalized = re.sub(r"\b(?:손목시계|시계|watch|watches)\b", " ", normalized, flags=re.I)
+    return " ".join(normalized.split())
+
+
+def dealer_watches(country, query, limit):
+    host, seller = WATCH_DEALERS[country]
+    response = request_json(f"https://{host}/api/2026-10/graphql.json", json_body={
+        "query": WATCH_QUERY, "variables": {"q": query, "n": min(limit * 3, 50), "country": country}})
+    if response.get("errors") or response.get("extensions", {}).get("context", {}).get("country") != country:
+        raise ValueError("판매처의 현지 상품 목록을 확인할 수 없습니다.")
+    rows = []
+    for product in response["data"]["search"]["nodes"]:
+        title = product["title"]
+        link = product.get("onlineStoreUrl") or ""
+        if not product["availableForSale"] or not link.startswith(f"https://{host}/"):
+            continue
+        if not title_matches(watch_query(title + " " + product["vendor"]), query):
+            continue
+        price = product["priceRange"]["minVariantPrice"]
+        row = offer(title, link, money(price["amount"], price["currencyCode"]), None, "seller_check_required")
+        row.update(market=country, seller=seller, source="watch_dealer", price_basis="min_variant_price",
+                   seller_availability="AvailableForSale")
+        rows.append(row)
+    return rows[:limit]
+
+
+def rolex_catalog(country, query, limit):
+    base = ROLEX_CATALOGS[country]
+    snapshot = json.loads(Path(__file__).with_name("rolex_reference_models.json").read_text(encoding="utf-8"))
+    rows = []
+    for model in snapshot["models"]:
+        family, reference = model.split("/")
+        title = f"Rolex {family.replace('-', ' ').title()} {reference[1:].upper()}"
+        if not title_matches(title, query):
+            continue
+        row = offer(title, f"{base}/watches/{family}/{reference}", None, None, "seller_check_required")
+        row.update(market=country, seller="Rolex", source="official_watch_catalog",
+                   model_code=reference[1:].upper(), source_checked_on=snapshot["checked_on"])
+        rows.append(row)
+    return rows[:limit]
+
+
 def storefront_search(market, keyword, limit):
     if market == "OVERSEAS":
         markets = {country: stores for country, stores in STOREFRONTS.items() if country != "KR"}
     else:
         markets = STOREFRONTS if market == "ALL" else {market: STOREFRONTS[market]}
     stores = [(country, host, seller) for country, shops in markets.items() for host, seller in shops.items()]
+    watch_term = watch_query(keyword) if ROLEX_NAMES.search(keyword) else None
+    if watch_term:
+        stores = []  # 한국은 다나와, 해외는 시계 판매처 또는 공식 카탈로그에서 조회한다.
     batches = {}
     errors = {}
     retry = {}
     translations = {}
     korean = bool(re.search(r"[가-힣]", keyword))
     with ThreadPoolExecutor(max_workers=6) as pool:
+        watches = {}
+        if watch_term:
+            for country in markets:
+                if country in WATCH_DEALERS:
+                    watches[country] = pool.submit(dealer_watches, country, watch_term, limit)
+                elif country in ROLEX_CATALOGS:
+                    watches[country] = pool.submit(rolex_catalog, country, watch_term, limit)
         series = re.search(r"(?<![a-z0-9])([sa]\d{2})(?!\d)", keyword, re.I)
         samsung = {country: pool.submit(samsung_products, country, keyword, series[1].lower(), limit)
                    for country in markets if series and (series[1].lower() == "s26" or country == "JP")}
@@ -394,6 +475,13 @@ def storefront_search(market, keyword, limit):
             except SEARCH_ERRORS as exc:
                 errors[seller] = str(exc)
 
+        for country, future in watches.items():
+            source = WATCH_DEALERS[country][1] if country in WATCH_DEALERS else f"Rolex {country}"
+            try:
+                batches[source] = future.result()
+            except SEARCH_ERRORS as exc:
+                errors[source] = str(exc)
+
         for country, future in samsung.items():
             try:
                 batches[f"Samsung {country}"] = future.result()
@@ -409,13 +497,21 @@ def storefront_search(market, keyword, limit):
     if "KR" in markets and not any(row.get("market") == "KR" for name, batch in batches.items()
                                    if name != "Samsung KR" for row in batch):
         try:
-            batches["다나와"] = danawa_products(keyword, limit)
+            domestic_query = keyword
+            if watch_term:
+                domestic_query = ROLEX_NAMES.sub("롤렉스", watch_term)
+                for local, english in WATCH_FAMILIES.items():
+                    domestic_query = re.sub(re.escape(english), local, domestic_query, flags=re.I)
+            rows = danawa_products(domestic_query, 30 if watch_term else limit)
+            if watch_term and not re.search("호환|시계줄|스트랩", keyword):
+                rows = [row for row in rows if not re.search("호환|시계줄|스트랩", row["title"])]
+            batches["다나와"] = rows[:limit]
         except SEARCH_ERRORS as exc:
             errors["다나와"] = str(exc)
 
     items = [row for group in zip_longest(*batches.values()) for row in group if row is not None]
     result = {"market": market, "destination_country": "KR", "errors": errors, "translated_queries": queries}
-    if market in ("AU", "TW"):
+    if market in ("AU", "TW") and not watch_term:
         result["mvp_payment_scope"] = "fiat_only"
     if market == "KR":
         terms = keyword.casefold().split()

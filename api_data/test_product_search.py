@@ -9,6 +9,36 @@ import direct_shipping as search_api
 
 
 class ProductSearchTests(unittest.TestCase):
+    def test_rolex_dealer_returns_available_local_offers(self):
+        self.assertEqual(search_api.watch_query("롤렉스 서브마리너 시계"), "Rolex Submariner")
+        product = {"title": "Submariner 126610", "vendor": "Rolex", "availableForSale": True,
+                   "onlineStoreUrl": "https://grandcaliber.com/products/submariner",
+                   "priceRange": {"minVariantPrice": {"amount": "12000", "currencyCode": "USD"}}}
+        variants = [product, dict(product, availableForSale=False), dict(product, title="Daytona"),
+                    dict(product, onlineStoreUrl="https://example.org/products/submariner")]
+        data = {"data": {"search": {"nodes": variants}}, "extensions": {"context": {"country": "US"}}}
+        with patch.object(search_api, "request_json", return_value=data) as request:
+            result = search_api.search("US", "롤렉스 서브마리너")
+        self.assertEqual(request.call_args.kwargs["json_body"]["variables"]["q"], "Rolex Submariner")
+        self.assertEqual([r["title"] for r in result["items"]], [product["title"]])
+        self.assertEqual(result["items"][0]["price"], {"amount": "12000", "currency": "USD"})
+
+    def test_rolex_reference_models_have_no_price_or_stock_claim(self):
+        for market, base in search_api.ROLEX_CATALOGS.items():
+            with self.subTest(market=market):
+                result = search_api.search(market, "롤렉스 서브마리너 126610")
+                rows = result["items"] + result.get("dispatch_unverified_items", [])
+                self.assertEqual([r["url"] for r in rows], [base + "/watches/submariner/m126610ln-0001"])
+                self.assertIsNone(rows[0]["price"])
+                self.assertNotIn("seller_availability", rows[0])
+
+    def test_rolex_domestic_search_filters_compatible_bands(self):
+        rows = [{"title": title, "market": "KR"} for title in ["롤렉스 서브마리너 호환 시계줄", "롤렉스 서브마리너"]]
+        with patch.object(search_api, "danawa_products", return_value=rows) as danawa:
+            result = search_api.search("KR", "Rolex Submariner")
+        self.assertEqual(danawa.call_args.args[0], "롤렉스 서브마리너")
+        self.assertEqual(result["items"], rows[1:])
+
     def test_parallel_fallback_is_shared_and_preserves_shipping_groups(self):
         shops = {"JP": {"a": "A", "b": "B"}, "CN": {"c": "C"}, "TW": {"d": "D"}}
         started = Barrier(4, timeout=4)

@@ -107,6 +107,10 @@ def feedback_form(owner, items, ratings, group):
 
 def show_product(item):
     st.text(item["title"])
+    if item.get("source") == "official_watch_catalog":
+        st.caption(f"{MARKETS[item['market']]} 공식 모델 카탈로그 ({item['source_checked_on']} 기준) / 판매 가격과 재고는 현지 판매처 확인")
+        st.link_button("공식 모델 보기", item["url"])
+        return
     if item.get("source") == "danawa":
         st.link_button("다나와에서 가격과 판매처 보기", item["url"])
         return
@@ -119,9 +123,9 @@ def show_product(item):
     details = [MARKETS.get(item.get("market")), item.get("seller"), item.get("model_code"),
                item.get("color"), amount, freight]
     if "seller_availability" in item:
-        details.append({"InStock": "현지 재고 있음", "OutOfStock": "현지 품절", "PreOrder": "현지 예약 판매"}.get(
+        details.append({"AvailableForSale": "현지 주문 가능", "InStock": "현지 재고 있음", "OutOfStock": "현지 품절", "PreOrder": "현지 예약 판매"}.get(
             item["seller_availability"], "현지 재고 미확인"))
-    if item.get("market") in ("AU", "TW"):
+    if item.get("market") in ("AU", "TW") and item.get("source") != "watch_dealer":
         details.append("법정통화 결제")
     if item.get("kr_direct_shipping") == "unverified":
         details.append("한국 직배송 미확인")
@@ -247,7 +251,10 @@ def show_results(result, owner, ratings):
     for item in sorted(items, key=relevance):
         show_product(item)
     if pending:
-        st.subheader("중국 본토 출고 미확인")
+        if all(item.get("source") == "official_watch_catalog" for item in pending):
+            st.subheader("중국 공식 모델 카탈로그")
+        else:
+            st.subheader("중국 본토 출고 미확인")
         for item in sorted(pending, key=relevance):
             show_product(item)
     quote_panel(items + pending, owner, result["market"])
@@ -292,8 +299,9 @@ def main():
     if market != "KR":
         st.caption("한국어 검색어와 일치하는 상품명이 없는 해외 판매처는 검색어를 MyMemory로 번역해 다시 조회합니다.")
     st.caption(f"기본 테스트 수령지  {product_quotes.SEOUL_STATION}")
+    st.session_state.setdefault("keyword", "롤렉스")
     with st.form("product_search"):
-        keyword = st.text_input("상품명 또는 모델명", key="keyword").strip()
+        keyword = st.text_input("상품명 또는 모델명", key="keyword", placeholder="롤렉스, 롤렉스 서브마리너, 갤럭시 S26").strip()
         postal_code = st.text_input("한국 수령지 우편번호", value=product_quotes.SEOUL_STATION_ZIP, max_chars=5) if use_ebay else None
         submitted = st.form_submit_button("검색", type="primary")
     if submitted:
