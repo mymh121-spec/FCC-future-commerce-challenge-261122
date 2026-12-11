@@ -1,0 +1,92 @@
+{
+  "description": "README.md · architecture.md · DATA_SOURCES.md · thinking.md 검증 시나리오용 오프라인 모의 상점 픽스처",
+  "rates_snapshot": {
+    "quote_currency": "KRW",
+    "sources": {
+      "fiat": "오프라인 모의 기준환율",
+      "stablecoins": "오프라인 모의 업비트 시세"
+    },
+    "fiat": {
+      "USD": { "krw_per_unit": "1400.00", "rate_date": "2026-12-11" },
+      "JPY": { "krw_per_unit": "9.30", "rate_date": "2026-12-11" },
+      "EUR": { "krw_per_unit": "1520.00", "rate_date": "2026-12-11" },
+      "CNH": { "krw_per_unit": "195.00", "rate_date": "2026-12-11" },
+      "GBP": { "krw_per_unit": "1780.00", "rate_date": "2026-12-11" },
+      "AUD": { "krw_per_unit": "910.00", "rate_date": "2026-12-11" },
+      "TWD": { "krw_per_unit": "43.50", "rate_date": "2026-12-11" }
+    },
+    "stablecoins": {
+      "USDC": { "peg_currency": "USD", "krw_per_unit": "1402", "updated_at": "2026-12-11T09:00:00+00:00" },
+      "USDT": { "peg_currency": "USD", "krw_per_unit": "1403", "updated_at": "2026-12-11T09:00:00+00:00" },
+      "EURC": { "peg_currency": "EUR", "krw_per_unit": "1525", "updated_at": "2026-12-11T09:00:00+00:00" },
+      "JPYC": { "peg_currency": "JPY", "krw_per_unit": "9.35", "updated_at": "2026-12-11T09:00:00+00:00" }
+    },
+    "errors": {}
+  },
+  "readme_payment_table": {
+    "item_subtotal_krw": 47000,
+    "shipping_krw": 3000,
+    "common_coupon_krw": 2000,
+    "extra_coupon_krw": 3000,
+    "approved_points": 6000,
+    "actual_points": 6000
+  },
+  "thinking_free_shipping_bias": [
+    {
+      "candidate_id": "standard-A",
+      "title": "테스트 상품 (일반 배송 A · 무료배송)",
+      "seller": "상점 A",
+      "item_krw": 30000,
+      "shipping_krw": 0,
+      "arrival_days": 5
+    },
+    {
+      "candidate_id": "standard-B",
+      "title": "테스트 상품 (일반 배송 B)",
+      "seller": "상점 B",
+      "item_krw": 27000,
+      "shipping_krw": 3000,
+      "arrival_days": 5
+    },
+    {
+      "candidate_id": "express-C",
+      "title": "테스트 상품 (특급 배송 C)",
+      "seller": "상점 C",
+      "item_krw": 30000,
+      "shipping_krw": 2000,
+      "arrival_days": 2
+    }
+  ],
+  "water_bundle_offers": [
+    {
+      "candidate_id": "water-kr-1",
+      "title": "제주 삼다수 생수 2L x 6병 (2묶음)",
+      "seller": "국내마트 A",
+      "market": "KR",
+      "dispatch_country": "KR",
+      "item_krw": 15900,
+      "shipping_krw": 0,
+      "arrival_days": 2
+    },
+    {
+      "candidate_id": "water-kr-2",
+      "title": "아이시스 8.0 생수 2L x 6병 (2묶음)",
+      "seller": "국내마트 B",
+      "market": "KR",
+      "dispatch_country": "KR",
+      "item_krw": 12900,
+      "shipping_krw": 3000,
+      "arrival_days": 2
+    },
+    {
+      "candidate_id": "water-kr-wrong-pack",
+      "title": "제주 삼다수 생수 500ml x 6병 (1묶음)",
+      "seller": "국내마트 C",
+      "market": "KR",
+      "dispatch_country": "KR",
+      "item_krw": 6500,
+      "shipping_krw": 3000,
+      "arrival_days": 1
+    }
+  ]
+}

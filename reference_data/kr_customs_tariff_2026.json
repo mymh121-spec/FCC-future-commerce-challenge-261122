@@ -1,0 +1,67 @@
+{
+  "metadata": {
+    "title": "대한민국 해외직구 통관 및 간이·기본 관세율 참고 기준표",
+    "source_url": "https://www.customs.go.kr/kcs/ad/tax/BuyTaxCalculation.do",
+    "effective_from": "2026-01-01",
+    "last_verified_on": "2026-12-11",
+    "next_review_on": "2027-01-15",
+    "disclaimer": "비교용 추정 세율이며 실제 세액은 통관 시 관세청 과세환율·HS코드·원산지 증빙 및 세관 고지서로 확정된다."
+  },
+  "de_minimis_usd": {
+    "US_list_clearance": 200,
+    "general_or_non_us": 150
+  },
+  "vat_rate": "0.10",
+  "luxury_watch_threshold_krw": 2000000,
+  "luxury_watch_ict_rate": "0.20",
+  "categories": {
+    "electronics": {
+      "label": "전자기기/IT (스마트폰·이어폰·키보드)",
+      "list_clearance_eligible": true,
+      "duty_rate": "0.00",
+      "required_docs": ["구매 영수증", "개인통관고유부호", "KC 전파인증 면제(자가사용 1대)"]
+    },
+    "stationery": {
+      "label": "문구·만년필",
+      "list_clearance_eligible": true,
+      "duty_rate": "0.08",
+      "required_docs": ["구매 영수증", "개인통관고유부호"]
+    },
+    "clothing": {
+      "label": "의류",
+      "list_clearance_eligible": true,
+      "duty_rate": "0.13",
+      "required_docs": ["구매 영수증", "개인통관고유부호"]
+    },
+    "footwear": {
+      "label": "신발",
+      "list_clearance_eligible": true,
+      "duty_rate": "0.13",
+      "required_docs": ["구매 영수증", "개인통관고유부호"]
+    },
+    "watch": {
+      "label": "손목시계",
+      "list_clearance_eligible": true,
+      "duty_rate": "0.08",
+      "required_docs": ["구매 영수증", "개인통관고유부호", "고가 시계 개별소비세 신고서(200만원 초과 시)"]
+    },
+    "food_beverage": {
+      "label": "식품·차·커피·생수",
+      "list_clearance_eligible": false,
+      "duty_rate": "0.08",
+      "required_docs": ["구매 영수증", "개인통관고유부호", "일반통관 신고서(목록통관 배제 품목)"]
+    },
+    "cosmetics": {
+      "label": "화장품",
+      "list_clearance_eligible": true,
+      "duty_rate": "0.065",
+      "required_docs": ["구매 영수증", "개인통관고유부호", "기능성 화장품 여부 확인"]
+    },
+    "general": {
+      "label": "일반 소비재",
+      "list_clearance_eligible": true,
+      "duty_rate": "0.08",
+      "required_docs": ["구매 영수증", "개인통관고유부호"]
+    }
+  }
+}

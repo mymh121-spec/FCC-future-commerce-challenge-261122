@@ -8,6 +8,13 @@ import product_quotes as quotes
 
 
 class QuoteTests(unittest.TestCase):
+    def _enter_context(self, cm):
+        if hasattr(super(), "enterContext"):
+            return super().enterContext(cm)
+        value = cm.__enter__()
+        self.addCleanup(cm.__exit__, None, None, None)
+        return value
+
     def setUp(self):
         self.item = dict(title="신발", model_code="AB1234-001", market="KR", seller="나이키 코리아",
                          url="https://www.nike.com/kr/t/shoe/AB1234-001")
@@ -19,7 +26,7 @@ class QuoteTests(unittest.TestCase):
         self.feed = {"marketplace": "KR", "groupKey": "group", "sizes": [
             {"productCode": "AB1234-001", "merchSkuId": "s", "availability": {"ship": "HIGH", "isAvailable": True}},
             {"productCode": "AB1234-002", "merchSkuId": "s", "availability": {"ship": "OOS", "isAvailable": False}}]}
-        self.enterContext(patch.object(quotes, "nike_page_props", return_value=self.page))
+        self._enter_context(patch.object(quotes, "nike_page_props", return_value=self.page))
 
     def lookup(self):
         with patch.object(quotes, "request_json", return_value=self.feed):
@@ -39,8 +46,8 @@ class QuoteTests(unittest.TestCase):
             self.assertEqual(quotes.lookup(self.item)["s"]["stock"], "unknown")
 
     def test_persistent_quotes_are_scoped_and_save_is_idempotent(self):
-        folder = self.enterContext(tempfile.TemporaryDirectory())
-        self.enterContext(patch.dict(os.environ, FCC_BUYER_DB_DIR=folder))
+        folder = self._enter_context(tempfile.TemporaryDirectory())
+        self._enter_context(patch.dict(os.environ, FCC_BUYER_DB_DIR=folder))
         buyer_server.initialize()
         q = self.lookup()
         buyer_server.save_quote("first", "id", q)
@@ -106,7 +113,8 @@ class QuoteTests(unittest.TestCase):
             ([dict(group, deliveryOptions=[rate("PICK_UP", "0")])], [line], None),
             ([dict(group, deliveryOptions=[rate("SHIPPING", "0")])], [line], "0"),
         ]:
-            payload = dict(userErrors=[], warnings=[], cart={"deliveryGroups": {"nodes": groups}, "lines": {"nodes": lines}})
+            cart_body = {"deliveryGroups": {"nodes": groups}, "lines": {"nodes": lines}}
+            payload = dict(userErrors=[], warnings=[], cart=cart_body)
             reply = {"extensions": {"context": {"country": "KR"}}, "data": {"cartCreate": payload}}
             with self.subTest(expected=expected), patch.object(quotes, "request_json", return_value=reply) as request:
                 result = quotes.station_delivery(item, q)

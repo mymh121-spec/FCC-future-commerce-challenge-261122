@@ -80,7 +80,11 @@ def nike_options(item, variant_id):
         inventory = request_json(url, headers={"nike-api-caller-id": "fcc-commerce"}, timeout=6)
         if isinstance(inventory, dict) and inventory.get("marketplace") == "KR" and inventory.get("groupKey") == group:
             for entry in inventory["sizes"]:
-                if isinstance(entry, dict) and entry.get("productCode") == code and isinstance(entry.get("availability"), dict):
+                if (
+                    isinstance(entry, dict)
+                    and entry.get("productCode") == code
+                    and isinstance(entry.get("availability"), dict)
+                ):
                     stocks[entry.get("merchSkuId")] = entry["availability"]
     except SEARCH_ERRORS:
         stocks.clear()
@@ -106,7 +110,8 @@ def nike_options(item, variant_id):
         options.append(dict(variant_id=sku, option=label, stock=stock,
                             stock_level=info.get("ship") if stock != "unknown" else None,
                             price=price, currency="KRW"))
-    return options, "0" if domestic_free else None, "국내 기본 배송 안내 기준, 일부 지역 제외" if domestic_free else None
+    shipping_basis = "국내 기본 배송 안내 기준, 일부 지역 제외" if domestic_free else None
+    return options, "0" if domestic_free else None, shipping_basis
 
 
 def storefront_options(item, variant_id):

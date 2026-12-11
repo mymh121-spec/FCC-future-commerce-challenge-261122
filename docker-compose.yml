@@ -1,0 +1,96 @@
+services:
+  fcc-api:
+    build: .
+    container_name: fcc-commerce-api
+    ports:
+      - "127.0.0.1:8000:8000"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - FCC_BUYER_DB_DIR=/data/fcc-server
+      - FCC_DB_URL=${FCC_DB_URL:-sqlite:////data/fcc-server/commerce_orders.sqlite3}
+    volumes:
+      - fcc_data:/data/fcc-server
+    command: ["uvicorn", "fcc_commerce.api_server:app", "--host", "0.0.0.0", "--port", "8000"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+
+  fcc-ui:
+    build: .
+    container_name: fcc-commerce-ui
+    depends_on:
+      fcc-api:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8501:8501"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - FCC_BUYER_DB_DIR=/data/fcc-server
+      - FCC_API_BASE_URL=http://fcc-api:8000
+    volumes:
+      - fcc_data:/data/fcc-server
+    command:
+      [
+        "streamlit",
+        "run",
+        "api_data/search_app.py",
+        "--server.address=0.0.0.0",
+        "--server.port=8501",
+        "--server.headless=true",
+        "--browser.gatherUsageStats=false"
+      ]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    restart: unless-stopped
+
+  fcc-scheduler:
+    build: .
+    container_name: fcc-commerce-scheduler
+    depends_on:
+      fcc-api:
+        condition: service_healthy
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - FCC_BUYER_DB_DIR=/data/fcc-server
+      - FCC_DB_URL=${FCC_DB_URL:-sqlite:////data/fcc-server/commerce_orders.sqlite3}
+    volumes:
+      - fcc_data:/data/fcc-server
+    command:
+      [
+        "python",
+        "-c",
+        "import time, os; from fcc_commerce.repository import CommerceDatabase; from fcc_commerce.scheduler import DurableCommerceScheduler; db = CommerceDatabase(os.environ['FCC_DB_URL']); s = DurableCommerceScheduler(db); exec('while True:\\n s.run_due_jobs()\\n time.sleep(60)')"
+      ]
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: fcc-commerce-postgres
+    profiles: ["postgres"]
+    environment:
+      - POSTGRES_DB=fcc_commerce
+      - POSTGRES_USER=fcc
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-fcc_dev_password}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - fcc_pgdata:/var/lib/postgresql/data
+    restart: unless-stopped
+
+volumes:
+  fcc_data:
+  fcc_pgdata:

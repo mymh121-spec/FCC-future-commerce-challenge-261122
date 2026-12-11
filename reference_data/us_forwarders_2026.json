@@ -1,0 +1,102 @@
+{
+  "metadata": {
+    "title": "미국·일본·유럽 주요 배대지 요율 및 판매세 비교 기준표 (프로토타입 참고)",
+    "source_url": "https://www.ohmyzip.com/menuContents/faq?frt_ctg_cd=4&scd_ctg_cd=23",
+    "effective_from": "2026-01-01",
+    "last_verified_on": "2026-12-11",
+    "next_review_on": "2027-03-01",
+    "disclaimer": "요율표 기반 추정 운임이며 실제 운임은 배대지 입고 후 재포장 실측 중량·부피로 확정된다."
+  },
+  "forwarders": [
+    {
+      "forwarder_id": "us-or-taxfree",
+      "name": "미국 오레곤(OR) 면세 배대지",
+      "country": "US",
+      "state": "OR",
+      "sales_tax_rate": "0.00",
+      "base_shipping_usd": "12.50",
+      "per_kg_usd": "5.50",
+      "repack_fee_usd": "2.00",
+      "consolidation_fee_per_extra_usd": "1.50",
+      "free_storage_days": 14,
+      "storage_fee_per_day_usd": "1.00",
+      "transit_days_to_kr": [5, 8],
+      "volumetric_divisor": 6000
+    },
+    {
+      "forwarder_id": "us-de-taxfree",
+      "name": "미국 델라웨어(DE) 면세 배대지",
+      "country": "US",
+      "state": "DE",
+      "sales_tax_rate": "0.00",
+      "base_shipping_usd": "13.00",
+      "per_kg_usd": "5.20",
+      "repack_fee_usd": "2.00",
+      "consolidation_fee_per_extra_usd": "1.50",
+      "free_storage_days": 14,
+      "storage_fee_per_day_usd": "1.00",
+      "transit_days_to_kr": [5, 7],
+      "volumetric_divisor": 6000
+    },
+    {
+      "forwarder_id": "us-ca-fast",
+      "name": "미국 캘리포니아(CA) 항공 특송 배대지",
+      "country": "US",
+      "state": "CA",
+      "sales_tax_rate": "0.095",
+      "base_shipping_usd": "9.50",
+      "per_kg_usd": "4.50",
+      "repack_fee_usd": "1.50",
+      "consolidation_fee_per_extra_usd": "1.00",
+      "free_storage_days": 14,
+      "storage_fee_per_day_usd": "1.00",
+      "transit_days_to_kr": [3, 5],
+      "volumetric_divisor": 6000
+    },
+    {
+      "forwarder_id": "us-wa-seattle",
+      "name": "미국 워싱턴주(WA) 시애틀 배대지",
+      "country": "US",
+      "state": "WA",
+      "sales_tax_rate": "0.098",
+      "base_shipping_usd": "10.00",
+      "per_kg_usd": "4.60",
+      "repack_fee_usd": "1.50",
+      "consolidation_fee_per_extra_usd": "1.00",
+      "free_storage_days": 14,
+      "storage_fee_per_day_usd": "1.00",
+      "transit_days_to_kr": [4, 6],
+      "volumetric_divisor": 6000
+    },
+    {
+      "forwarder_id": "jp-osaka",
+      "name": "일본 오사카 배대지",
+      "country": "JP",
+      "state": "OSAKA",
+      "sales_tax_rate": "0.00",
+      "base_shipping_usd": "10.00",
+      "per_kg_usd": "4.20",
+      "repack_fee_usd": "1.00",
+      "consolidation_fee_per_extra_usd": "1.00",
+      "free_storage_days": 14,
+      "storage_fee_per_day_usd": "1.00",
+      "transit_days_to_kr": [3, 5],
+      "volumetric_divisor": 6000
+    },
+    {
+      "forwarder_id": "eu-de-frankfurt",
+      "name": "유럽 독일(DE) 배대지",
+      "country": "DE",
+      "state": "HE",
+      "sales_tax_rate": "0.00",
+      "base_shipping_usd": "16.00",
+      "per_kg_usd": "6.50",
+      "repack_fee_usd": "2.50",
+      "consolidation_fee_per_extra_usd": "2.00",
+      "free_storage_days": 14,
+      "storage_fee_per_day_usd": "1.50",
+      "transit_days_to_kr": [5, 9],
+      "volumetric_divisor": 6000
+    }
+  ]
+}

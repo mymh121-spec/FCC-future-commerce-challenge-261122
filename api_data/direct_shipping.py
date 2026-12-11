@@ -8,17 +8,29 @@ import os
 import re
 import subprocess
 import unicodedata
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from html import unescape
 from http.client import HTTPException
 from itertools import zip_longest
 from pathlib import Path
 from time import time_ns
+from typing import Protocol
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
+try:
+    from http_client import ThreadSafeTTLCache
+except ImportError:
+    ThreadSafeTTLCache = None  # type: ignore[assignment]
+
+try:
+    from fcc_commerce.glossary_translator import lookup_glossary_translation
+except ImportError:
+    lookup_glossary_translation = None  # type: ignore[assignment]
 
 EBAY_DOMAINS = {"US": "ebay.com", "DE": "ebay.de", "FR": "ebay.fr", "GB": "ebay.co.uk",
                 "IT": "ebay.it", "ES": "ebay.es"}
@@ -29,6 +41,13 @@ def credential(name):
     value = os.getenv(name)
     if value:
         return value
+    try:
+        import keyring  # type: ignore[import-not-found]
+        stored = keyring.get_password("fcc-commerce", name)
+        if stored:
+            return stored
+    except Exception:
+        pass
     try:
         result = subprocess.run(
             ["secret-tool", "lookup", "service", "fcc-commerce", "name", name],
@@ -94,7 +113,9 @@ MARKET_LANGUAGE = {"JP": "JA", "CN": "ZH_CN", "TW": "ZH_TW", "DE": "DE", "FR": "
                    "IT": "IT", "ES": "ES"}
 SEARCH_ERRORS = (OSError, HTTPException, RuntimeError, ValueError, KeyError, TypeError)
 KR_CATALOG_QUERY = """
-query Products($query: String!, $limit: Int!, $withOrigin: Boolean!, $language: LanguageCode!) @inContext(country: KR, language: $language) {
+query Products(
+  $query: String!, $limit: Int!, $withOrigin: Boolean!, $language: LanguageCode!
+) @inContext(country: KR, language: $language) {
   localization { availableLanguages { isoCode } }
   search(query: $query, first: $limit, types: [PRODUCT], unavailableProducts: HIDE) {
     nodes { ... on Product {
@@ -147,13 +168,37 @@ def storefront_page(host, seller, keyword, limit, market, language="KO"):
     return rows, languages
 
 
-def title_matches(title, keyword):
+def title_matches(title: str, keyword: str) -> bool:
     title = unicodedata.normalize("NFKC", title).casefold()
     terms = re.findall(r"[^\W_]+", unicodedata.normalize("NFKC", keyword).casefold())
     return bool(terms) and all(term in title for term in terms)
 
 
 NIKE_STYLE = re.compile(r"\b[A-Z0-9]{2}\d{4}-\d{3}\b", re.I)
+
+
+def _extract_danawa_price(entry: dict, page: str, link: str) -> dict | None:
+    target = entry.get("item") if isinstance(entry.get("item"), dict) else entry
+    offers = target.get("offers")
+    if isinstance(offers, list) and offers:
+        offers = offers[0]
+    if isinstance(offers, dict):
+        raw = offers.get("lowPrice") or offers.get("price")
+        currency = str(offers.get("priceCurrency") or "KRW").upper()
+        if raw is not None:
+            cleaned = str(raw).replace(",", "").strip()
+            if re.fullmatch(r"\d+(?:\.\d+)?", cleaned) and float(cleaned) > 0:
+                return money(cleaned, currency)
+    pcode = re.search(r"[?&]pcode=(\d+)", link)
+    if pcode:
+        code = pcode[1]
+        html_price = re.search(
+            rf'id=["\']min_price_{code}["\'][^>]*value=["\']?(\d+)["\']?',
+            page,
+        )
+        if html_price and int(html_price[1]) > 0:
+            return money(html_price[1], "KRW")
+    return None
 
 
 def danawa_products(keyword, limit):
@@ -167,13 +212,17 @@ def danawa_products(keyword, limit):
         if not isinstance(listing, dict) or listing.get("@type") != "ItemList":
             continue
         for entry in listing.get("itemListElement", []):
-            title = entry.get("name", "")
-            link = entry.get("url", "")
+            target = entry.get("item") if isinstance(entry.get("item"), dict) else entry
+            title = target.get("name") or entry.get("name", "")
+            link = target.get("url") or entry.get("url", "")
             if urlsplit(link).netloc != "prod.danawa.com" or not link.startswith("https://"):
                 continue
             if title_matches(title, keyword):
-                row = offer(title, link, None, None, "unverified")
+                price = _extract_danawa_price(entry, page, link)
+                row = offer(title, link, price, None, "unverified", kr_direct_shipping="not_applicable")
                 row.update(market="KR", seller="다나와 가격비교", source="danawa")
+                if price is not None:
+                    row["price_source"] = "comparison_catalog"
                 items.append(row)
         break
     return items[:limit]
@@ -320,10 +369,22 @@ def nike_korea(keyword, limit):
     return rows
 
 
+_TRANSLATION_CACHE = ThreadSafeTTLCache(maxsize=512, ttl=86400.0) if ThreadSafeTTLCache is not None else {}
+
+
 def translate_keyword(keyword, language):
     if len(keyword.encode("utf-8")) > 500:
         raise ValueError("번역할 검색어가 500바이트를 넘습니다.")
     target = language.replace("_", "-").lower()
+    if lookup_glossary_translation is not None:
+        offline = lookup_glossary_translation(keyword, target)
+        if offline:
+            return offline
+    cache_key = (keyword, target)
+    if cache_key in _TRANSLATION_CACHE:
+        cached = _TRANSLATION_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
     response = request_json("https://api.mymemory.translated.net/get",
                             query={"q": keyword, "langpair": "ko|" + target})
     if str(response.get("responseStatus")) != "200" or response.get("quotaFinished"):
@@ -336,6 +397,12 @@ def translate_keyword(keyword, language):
     for token in identifiers:
         if token.casefold() not in translated.casefold():
             translated += " " + token
+    if ThreadSafeTTLCache is not None and isinstance(_TRANSLATION_CACHE, ThreadSafeTTLCache):
+        _TRANSLATION_CACHE.set(cache_key, translated)
+    else:
+        if len(_TRANSLATION_CACHE) >= 512:
+            _TRANSLATION_CACHE.pop(next(iter(_TRANSLATION_CACHE)))
+        _TRANSLATION_CACHE[cache_key] = translated
     return translated
 
 
@@ -409,125 +476,561 @@ def rolex_catalog(country, query, limit):
     return rows[:limit]
 
 
-def storefront_search(market, keyword, limit):
-    if market == "OVERSEAS":
-        markets = {country: stores for country, stores in STOREFRONTS.items() if country != "KR"}
-    else:
-        markets = STOREFRONTS if market == "ALL" else {market: STOREFRONTS[market]}
-    stores = [(country, host, seller) for country, shops in markets.items() for host, seller in shops.items()]
-    watch_term = watch_query(keyword) if ROLEX_NAMES.search(keyword) else None
-    if watch_term:
-        stores = []  # 한국은 다나와, 해외는 시계 판매처 또는 공식 카탈로그에서 조회한다.
-    batches = {}
-    errors = {}
-    retry = {}
-    translations = {}
+@dataclass(frozen=True)
+class SearchQuery:
+    market: str
+    keyword: str
+    limit: int = 5
+    postal_code: str | None = None
+    include_domestic_comparison: bool = False
+
+    def validate(self) -> None:
+        if not self.keyword.strip() or not 1 <= self.limit <= 30:
+            raise ValueError("검색어와 1~30 사이의 조회 건수가 필요합니다.")
+
+
+class MarketProvider(Protocol):
+    """Extensible strategy interface for market-specific shipping search."""
+
+    def supports(self, query: SearchQuery) -> bool: ...
+
+    def search(self, query: SearchQuery) -> dict: ...
+
+
+class SpecialtyCollector(Protocol):
+    """Plugin interface for brand/category-specific catalog collectors."""
+
+    def overrides_storefronts(self, keyword: str) -> bool: ...
+
+    def transform_domestic_query(self, keyword: str) -> str: ...
+
+    def filter_domestic_rows(self, keyword: str, rows: list[dict]) -> list[dict]: ...
+
+    def submit(
+        self,
+        pool: ThreadPoolExecutor,
+        markets: dict[str, dict[str, str]],
+        keyword: str,
+        limit: int,
+    ) -> dict[str, Future]: ...
+
+
+class RolexWatchCollector:
+    """Specialty collector for Rolex watch dealers and official reference catalogs."""
+
+    def overrides_storefronts(self, keyword: str) -> bool:
+        return bool(ROLEX_NAMES.search(keyword))
+
+    def transform_domestic_query(self, keyword: str) -> str:
+        if not self.overrides_storefronts(keyword):
+            return keyword
+        watch_term = watch_query(keyword)
+        domestic_query = ROLEX_NAMES.sub("롤렉스", watch_term)
+        for local, english in WATCH_FAMILIES.items():
+            domestic_query = re.sub(re.escape(english), local, domestic_query, flags=re.I)
+        return domestic_query
+
+    def filter_domestic_rows(self, keyword: str, rows: list[dict]) -> list[dict]:
+        if self.overrides_storefronts(keyword) and not re.search("호환|시계줄|스트랩", keyword):
+            return [row for row in rows if not re.search("호환|시계줄|스트랩", row["title"])]
+        return rows
+
+    def submit(
+        self,
+        pool: ThreadPoolExecutor,
+        markets: dict[str, dict[str, str]],
+        keyword: str,
+        limit: int,
+    ) -> dict[str, Future]:
+        if not self.overrides_storefronts(keyword):
+            return {}
+        watch_term = watch_query(keyword)
+        tasks: dict[str, Future] = {}
+        for country in markets:
+            if country in WATCH_DEALERS:
+                source = WATCH_DEALERS[country][1]
+                tasks[source] = pool.submit(dealer_watches, country, watch_term, limit)
+            elif country in ROLEX_CATALOGS:
+                tasks[f"Rolex {country}"] = pool.submit(rolex_catalog, country, watch_term, limit)
+        return tasks
+
+
+class SamsungGalaxyCollector:
+    """Specialty collector for Samsung Galaxy regional storefronts."""
+
+    _SERIES_RE = re.compile(r"(?<![a-z0-9])([sa]\d{2})(?!\d)", re.I)
+
+    def overrides_storefronts(self, keyword: str) -> bool:
+        return False
+
+    def transform_domestic_query(self, keyword: str) -> str:
+        return keyword
+
+    def filter_domestic_rows(self, keyword: str, rows: list[dict]) -> list[dict]:
+        return rows
+
+    def submit(
+        self,
+        pool: ThreadPoolExecutor,
+        markets: dict[str, dict[str, str]],
+        keyword: str,
+        limit: int,
+    ) -> dict[str, Future]:
+        series = self._SERIES_RE.search(keyword)
+        if not series:
+            return {}
+        code = series[1].lower()
+        return {
+            f"Samsung {country}": pool.submit(samsung_products, country, keyword, code, limit)
+            for country in markets
+            if code == "s26" or country == "JP"
+        }
+
+
+class NikeKoreaCollector:
+    """Specialty collector for Nike Korea official catalog."""
+
+    def overrides_storefronts(self, keyword: str) -> bool:
+        return False
+
+    def transform_domestic_query(self, keyword: str) -> str:
+        return keyword
+
+    def filter_domestic_rows(self, keyword: str, rows: list[dict]) -> list[dict]:
+        return rows
+
+    def submit(
+        self,
+        pool: ThreadPoolExecutor,
+        markets: dict[str, dict[str, str]],
+        keyword: str,
+        limit: int,
+    ) -> dict[str, Future]:
+        if "KR" not in markets:
+            return {}
+        nike_term = nike_query(keyword)
+        if not nike_term:
+            return {}
+        return {"나이키 코리아": pool.submit(nike_korea, nike_term, limit)}
+
+
+def _has_env_credentials(*names: str) -> bool:
+    return all(bool(os.getenv(name)) for name in names)
+
+
+def _rakuten_items_with_fallback(keyword: str, limit: int) -> list[dict]:
+    rows = rakuten(keyword, limit)
     korean = bool(re.search(r"[가-힣]", keyword))
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        watches = {}
-        if watch_term:
-            for country in markets:
-                if country in WATCH_DEALERS:
-                    watches[country] = pool.submit(dealer_watches, country, watch_term, limit)
-                elif country in ROLEX_CATALOGS:
-                    watches[country] = pool.submit(rolex_catalog, country, watch_term, limit)
-        series = re.search(r"(?<![a-z0-9])([sa]\d{2})(?!\d)", keyword, re.I)
-        samsung = {country: pool.submit(samsung_products, country, keyword, series[1].lower(), limit)
-                   for country in markets if series and (series[1].lower() == "s26" or country == "JP")}
-        nike_term = nike_query(keyword) if "KR" in markets else None
-        nike = pool.submit(nike_korea, nike_term, limit) if nike_term else None
-        first = {seller: pool.submit(storefront_page, host, seller, keyword, limit, country)
-                 for country, host, seller in stores}
-        for country, host, seller in stores:
-            try:
-                rows, languages = first[seller].result()
-            except SEARCH_ERRORS as exc:
-                errors[seller] = str(exc)
-                continue
-            if korean or country == "KR":
-                rows = [row for row in rows if title_matches(row["title"], keyword)]
-            batches[seller] = rows
-            if rows or not korean or country == "KR":
-                continue
-            preferred = MARKET_LANGUAGE.get(country, "EN")
-            language = preferred if preferred in languages else "EN"
-            if language in languages:
-                retry[seller] = (country, host, language)
-                if language not in translations:
-                    translations[language] = pool.submit(translate_keyword, keyword, language)
+    if korean:
+        rows = [row for row in rows if title_matches(row["title"], keyword)]
+        if not rows:
+            translated = translate_keyword(keyword, "JA")
+            if translated.casefold() != keyword.casefold():
+                rows = [
+                    row for row in rakuten(translated, limit)
+                    if title_matches(row["title"], translated)
+                ]
+    for row in rows:
+        row.setdefault("market", "JP")
+        row.setdefault("seller", "Rakuten")
+        row.setdefault("source", "rakuten")
+    return rows[:limit]
 
-        retries = {}
-        queries = {}
-        for seller, (country, host, language) in retry.items():
-            try:
-                translated = translations[language].result()
-            except SEARCH_ERRORS as exc:
-                errors[seller] = f"검색어 번역 실패 ({language}) {exc}"
-                continue
-            if translated.casefold() == keyword.casefold():
-                continue
-            queries[seller] = {"language": language, "keyword": translated}
-            retries[seller] = pool.submit(storefront_page, host, seller, translated, limit, country, language)
-        for seller, future in retries.items():
-            try:
-                rows, _ = future.result()
-                batches[seller] = [row for row in rows if title_matches(row["title"], queries[seller]["keyword"])]
-            except SEARCH_ERRORS as exc:
-                errors[seller] = str(exc)
 
-        for country, future in watches.items():
-            source = WATCH_DEALERS[country][1] if country in WATCH_DEALERS else f"Rolex {country}"
-            try:
-                batches[source] = future.result()
-            except SEARCH_ERRORS as exc:
-                errors[source] = str(exc)
+def _aliexpress_combined_rows(keyword: str, limit: int) -> list[dict]:
+    payload = aliexpress_search(keyword, limit)
+    combined = []
+    for row in payload.get("items", []):
+        row.setdefault("market", "CN")
+        row.setdefault("seller", "AliExpress")
+        row.setdefault("source", "aliexpress")
+        combined.append(row)
+    for row in payload.get("dispatch_unverified_items", []):
+        row.setdefault("market", "CN")
+        row.setdefault("seller", "AliExpress")
+        row.setdefault("source", "aliexpress")
+        combined.append(row)
+    return combined
 
-        for country, future in samsung.items():
-            try:
-                batches[f"Samsung {country}"] = future.result()
-            except SEARCH_ERRORS as exc:
-                errors[f"Samsung {country}"] = str(exc)
 
-        if nike:
-            try:
-                batches["나이키 코리아"] = nike.result()
-            except SEARCH_ERRORS as exc:
-                errors["나이키 코리아"] = str(exc)
+class RakutenOpenMarketCollector:
+    """Universal open-market collector for Rakuten Japan when API credentials are present."""
 
-    if "KR" in markets and not any(row.get("market") == "KR" for name, batch in batches.items()
-                                   if name != "Samsung KR" for row in batch):
+    def overrides_storefronts(self, keyword: str) -> bool:
+        return False
+
+    def transform_domestic_query(self, keyword: str) -> str:
+        return keyword
+
+    def filter_domestic_rows(self, keyword: str, rows: list[dict]) -> list[dict]:
+        return rows
+
+    def submit(
+        self,
+        pool: ThreadPoolExecutor,
+        markets: dict[str, dict[str, str]],
+        keyword: str,
+        limit: int,
+    ) -> dict[str, Future]:
+        if "JP" not in markets or not _has_env_credentials("RAKUTEN_ACCESS_KEY", "RAKUTEN_APP_ID"):
+            return {}
+        return {"Rakuten": pool.submit(_rakuten_items_with_fallback, keyword, limit)}
+
+
+class AliExpressOpenMarketCollector:
+    """Universal open-market collector for AliExpress when API credentials are present."""
+
+    def overrides_storefronts(self, keyword: str) -> bool:
+        return False
+
+    def transform_domestic_query(self, keyword: str) -> str:
+        return keyword
+
+    def filter_domestic_rows(self, keyword: str, rows: list[dict]) -> list[dict]:
+        return rows
+
+    def submit(
+        self,
+        pool: ThreadPoolExecutor,
+        markets: dict[str, dict[str, str]],
+        keyword: str,
+        limit: int,
+    ) -> dict[str, Future]:
+        if "CN" not in markets or not _has_env_credentials("ALIEXPRESS_APP_KEY", "ALIEXPRESS_APP_SECRET"):
+            return {}
+        return {"AliExpress": pool.submit(_aliexpress_combined_rows, keyword, limit)}
+
+
+DEFAULT_SPECIALTY_COLLECTORS: tuple[SpecialtyCollector, ...] = (
+    RolexWatchCollector(),
+    SamsungGalaxyCollector(),
+    NikeKoreaCollector(),
+    RakutenOpenMarketCollector(),
+    AliExpressOpenMarketCollector(),
+)
+
+
+class StorefrontMarketProvider:
+    """Aggregates general storefronts, pluggable specialty collectors, and domestic fallback."""
+
+    def __init__(self, collectors: Sequence[SpecialtyCollector] | None = None):
+        self._collectors = tuple(DEFAULT_SPECIALTY_COLLECTORS if collectors is None else collectors)
+
+    def supports(self, query: SearchQuery) -> bool:
+        return query.market in ("ALL", "OVERSEAS") or query.market in STOREFRONTS
+
+    @staticmethod
+    def _resolve_markets(market: str) -> dict[str, dict[str, str]]:
+        if market == "OVERSEAS":
+            return {country: stores for country, stores in STOREFRONTS.items() if country != "KR"}
+        return STOREFRONTS if market == "ALL" else {market: STOREFRONTS[market]}
+
+    def _collect_domestic_fallback(
+        self,
+        keyword: str,
+        limit: int,
+        skip_storefronts: bool,
+        batches: dict,
+        errors: dict,
+    ) -> None:
         try:
             domestic_query = keyword
-            if watch_term:
-                domestic_query = ROLEX_NAMES.sub("롤렉스", watch_term)
-                for local, english in WATCH_FAMILIES.items():
-                    domestic_query = re.sub(re.escape(english), local, domestic_query, flags=re.I)
-            rows = danawa_products(domestic_query, 30 if watch_term else limit)
-            if watch_term and not re.search("호환|시계줄|스트랩", keyword):
-                rows = [row for row in rows if not re.search("호환|시계줄|스트랩", row["title"])]
+            for collector in self._collectors:
+                domestic_query = collector.transform_domestic_query(domestic_query)
+            rows = danawa_products(domestic_query, 30 if skip_storefronts else limit)
+            for collector in self._collectors:
+                rows = collector.filter_domestic_rows(keyword, rows)
             batches["다나와"] = rows[:limit]
         except SEARCH_ERRORS as exc:
             errors["다나와"] = str(exc)
 
-    items = [row for group in zip_longest(*batches.values()) for row in group if row is not None]
-    result = {"market": market, "destination_country": "KR", "errors": errors, "translated_queries": queries}
-    if market in ("AU", "TW") and not watch_term:
-        result["mvp_payment_scope"] = "fiat_only"
-    if market == "KR":
-        terms = keyword.casefold().split()
-        items.sort(key=lambda row: sum(term not in row["title"].casefold() for term in terms))
-        query = urlencode({"query": keyword})
-        result["browser_search"] = {
-            "danawa": "https://search.danawa.com/dsearch.php?" + query,
-            "naver": "https://search.naver.com/search.naver?" + query,
+    def search(self, query: SearchQuery) -> dict:
+        market, keyword, limit = query.market, query.keyword, query.limit
+        markets = self._resolve_markets(market)
+        skip_storefronts = any(c.overrides_storefronts(keyword) for c in self._collectors)
+        stores = (
+            []
+            if skip_storefronts
+            else [(country, host, seller) for country, shops in markets.items() for host, seller in shops.items()]
+        )
+        batches: dict = {}
+        errors: dict = {}
+        retry: dict = {}
+        translations: dict = {}
+        korean = bool(re.search(r"[가-힣]", keyword))
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            specialty_futures: list[tuple[str, Future]] = []
+            for collector in self._collectors:
+                for source, future in collector.submit(pool, markets, keyword, limit).items():
+                    specialty_futures.append((source, future))
+
+            first = {seller: pool.submit(storefront_page, host, seller, keyword, limit, country)
+                     for country, host, seller in stores}
+            for country, host, seller in stores:
+                try:
+                    rows, languages = first[seller].result()
+                except SEARCH_ERRORS as exc:
+                    errors[seller] = str(exc)
+                    continue
+                if korean or country == "KR":
+                    rows = [row for row in rows if title_matches(row["title"], keyword)]
+                batches[seller] = rows
+                if rows or not korean or country == "KR":
+                    continue
+                preferred = MARKET_LANGUAGE.get(country, "EN")
+                language = preferred if preferred in languages else "EN"
+                if language in languages:
+                    retry[seller] = (country, host, language)
+                    if language not in translations:
+                        translations[language] = pool.submit(translate_keyword, keyword, language)
+
+            retries = {}
+            queries = {}
+            for seller, (country, host, language) in retry.items():
+                try:
+                    translated = translations[language].result()
+                except SEARCH_ERRORS as exc:
+                    errors[seller] = f"검색어 번역 실패 ({language}) {exc}"
+                    continue
+                if translated.casefold() == keyword.casefold():
+                    continue
+                queries[seller] = {"language": language, "keyword": translated}
+                retries[seller] = pool.submit(storefront_page, host, seller, translated, limit, country, language)
+            for seller, future in retries.items():
+                try:
+                    rows, _ = future.result()
+                    batches[seller] = [row for row in rows if title_matches(row["title"], queries[seller]["keyword"])]
+                except SEARCH_ERRORS as exc:
+                    errors[seller] = str(exc)
+
+            for source, future in specialty_futures:
+                try:
+                    batches[source] = future.result()
+                except SEARCH_ERRORS as exc:
+                    errors[source] = str(exc)
+
+        need_domestic = "KR" in markets and (
+            query.include_domestic_comparison
+            or not any(
+                row.get("market") == "KR"
+                for name, batch in batches.items()
+                if name != "Samsung KR"
+                for row in batch
+            )
+        )
+        if need_domestic:
+            self._collect_domestic_fallback(keyword, limit, skip_storefronts, batches, errors)
+
+        items = [row for group in zip_longest(*batches.values()) for row in group if row is not None]
+        result = {"market": market, "destination_country": "KR", "errors": errors, "translated_queries": queries}
+        if market in ("AU", "TW") and not skip_storefronts:
+            result["mvp_payment_scope"] = "fiat_only"
+        if market == "KR":
+            terms = keyword.casefold().split()
+            items.sort(key=lambda row: sum(term not in row["title"].casefold() for term in terms))
+            encoded = urlencode({"query": keyword})
+            result["browser_search"] = {
+                "danawa": "https://search.danawa.com/dsearch.php?" + encoded,
+                "naver": "https://search.naver.com/search.naver?" + encoded,
+            }
+        selected = items[:limit]
+        if market in ("ALL", "OVERSEAS", "CN"):
+            result["dispatch_unverified_items"] = [row for row in selected
+                                                   if row["market"] == "CN" and row["dispatch_country"] is None]
+            selected = [row for row in selected if row["market"] != "CN" or row["dispatch_country"] is not None]
+        result["items"] = selected
+        return result
+
+
+class EbayMarketProvider:
+    """eBay browse search provider with Korean keyword translation fallback."""
+
+    def supports(self, query: SearchQuery) -> bool:
+        return query.market in EBAY_COUNTRIES and query.postal_code is not None
+
+    def search(self, query: SearchQuery) -> dict:
+        market, keyword, limit, postal_code = query.market, query.keyword, query.limit, query.postal_code
+        if not re.fullmatch(r"[0-9]{5}", postal_code or ""):
+            raise ValueError("eBay 조회에는 한국 우편번호 5자리가 필요합니다.")
+        result = {"market": market, "destination_country": "KR", "items": []}
+        term = keyword
+        try:
+            result["items"] = ebay(market, term, limit, postal_code)
+        except SEARCH_ERRORS as exc:
+            result["errors"] = {"eBay": str(exc)}
+        korean = bool(re.search(r"[가-힣]", keyword))
+        if korean and result["items"]:
+            result["items"] = [row for row in result["items"] if title_matches(row["title"], keyword)]
+        if korean and not result["items"]:
+            try:
+                term = translate_keyword(keyword, MARKET_LANGUAGE.get(market, "EN"))
+                if term.casefold() != keyword.casefold():
+                    lang_code = MARKET_LANGUAGE.get(market, "EN")
+                    result["translated_queries"] = {"eBay": {"language": lang_code, "keyword": term}}
+                    if not result.get("errors"):
+                        rows = ebay(market, term, limit, postal_code)
+                        result["items"] = [row for row in rows if title_matches(row["title"], term)]
+            except SEARCH_ERRORS as exc:
+                result.setdefault("errors", {})["eBay 재검색"] = str(exc)
+        ebay_url = f"https://www.{EBAY_DOMAINS[market]}/sch/i.html?" + urlencode({"_nkw": term})
+        result["browser_search"] = {"ebay": ebay_url}
+        return result
+
+
+class RakutenMarketProvider:
+    """Direct universal search provider for Rakuten Ichiba (JP -> KR)."""
+
+    def supports(self, query: SearchQuery) -> bool:
+        return query.market == "RAKUTEN"
+
+    def search(self, query: SearchQuery) -> dict:
+        keyword, limit = query.keyword, query.limit
+        errors: dict[str, str] = {}
+        items: list[dict] = []
+        try:
+            items = _rakuten_items_with_fallback(keyword, limit)
+        except SEARCH_ERRORS as exc:
+            errors["Rakuten"] = str(exc)
+        return {
+            "market": "RAKUTEN",
+            "destination_country": "KR",
+            "items": items,
+            "errors": errors,
+            "browser_search": {
+                "rakuten": "https://search.rakuten.co.jp/search/mall/" + quote(keyword) + "/",
+            },
         }
-    selected = items[:limit]
-    if market in ("ALL", "OVERSEAS", "CN"):
-        result["dispatch_unverified_items"] = [row for row in selected
-                                               if row["market"] == "CN" and row["dispatch_country"] is None]
-        selected = [row for row in selected if row["market"] != "CN" or row["dispatch_country"] is not None]
-    result["items"] = selected
-    return result
+
+
+class AliExpressMarketProvider:
+    """Direct universal search provider for AliExpress (CN -> KR)."""
+
+    def supports(self, query: SearchQuery) -> bool:
+        return query.market == "ALIEXPRESS"
+
+    def search(self, query: SearchQuery) -> dict:
+        keyword, limit = query.keyword, query.limit
+        try:
+            payload = aliexpress_search(keyword, limit)
+        except SEARCH_ERRORS as exc:
+            payload = {
+                "market": "ALIEXPRESS",
+                "destination_country": "KR",
+                "items": [],
+                "dispatch_unverified_items": [],
+                "errors": {"AliExpress": str(exc)},
+            }
+        else:
+            payload["market"] = "ALIEXPRESS"
+            for group in (payload.get("items", []), payload.get("dispatch_unverified_items", [])):
+                for row in group:
+                    row.setdefault("market", "CN")
+                    row.setdefault("seller", "AliExpress")
+                    row.setdefault("source", "aliexpress")
+        payload["browser_search"] = {
+            "aliexpress": "https://ko.aliexpress.com/wholesale?" + urlencode({"SearchText": keyword}),
+        }
+        return payload
+
+
+class NaverWebMarketProvider:
+    """Direct universal web product discovery provider using NAVER Search API."""
+
+    _TAG_RE = re.compile(r"<[^>]+>")
+
+    def supports(self, query: SearchQuery) -> bool:
+        return query.market == "NAVER"
+
+    def search(self, query: SearchQuery) -> dict:
+        keyword, limit = query.keyword, query.limit
+        errors: dict[str, str] = {}
+        items: list[dict] = []
+        try:
+            raw = naver_web_search(keyword, limit)
+            for entry in raw.get("results", []):
+                clean_title = unescape(self._TAG_RE.sub("", entry.get("title", ""))).strip()
+                link = entry.get("link", "")
+                if not clean_title or not link.startswith("https://"):
+                    continue
+                row = offer(clean_title, link, None, None, "unverified", kr_direct_shipping="not_applicable")
+                row.update(market="KR", seller=urlsplit(link).hostname or "NAVER", source="naver_web")
+                items.append(row)
+        except SEARCH_ERRORS as exc:
+            errors["NAVER"] = str(exc)
+        encoded = urlencode({"query": keyword})
+        return {
+            "market": "NAVER",
+            "destination_country": "KR",
+            "items": items[:limit],
+            "errors": errors,
+            "browser_search": {
+                "naver": "https://search.naver.com/search.naver?" + encoded,
+                "danawa": "https://search.danawa.com/dsearch.php?" + encoded,
+            },
+        }
+
+
+class StablecoinMarketProvider:
+    """스테이블코인 결제 지원 판매처(Coinbase Shop·JPYC EC·KStore·일본직판) 통합 병렬 검색 프로바이더."""
+
+    def supports(self, query: SearchQuery) -> bool:
+        return query.market == "STABLECOIN"
+
+    def search(self, query: SearchQuery) -> dict:
+        import stablecoin_shops as sc
+
+        keyword, limit = query.keyword, query.limit
+        errors: dict[str, str] = {}
+        batches: dict[str, list[dict]] = {}
+        shops = (
+            ("Coinbase Shop (USDC)", sc.coinbase_shop),
+            ("JPYC EC (JPYC)", sc.jpyc_ec),
+            ("KStore (EURC·배대지)", sc.kstore),
+            ("일본직판 (JPYC·배대지)", sc.nihon_chokuhan),
+        )
+        with ThreadPoolExecutor(max_workers=len(shops)) as pool:
+            futures = {name: pool.submit(fn, keyword, limit) for name, fn in shops}
+            for name, fut in futures.items():
+                try:
+                    batches[name] = fut.result()
+                except SEARCH_ERRORS as exc:
+                    errors[name] = str(exc)
+        items = [row for group in zip_longest(*batches.values()) for row in group if row is not None]
+        return {
+            "market": "STABLECOIN",
+            "destination_country": "KR",
+            "items": items[:limit],
+            "errors": errors,
+            "browser_search": {
+                "cryptorefills_flights": "https://www.cryptorefills.com/en/flights",
+                "cryptorefills_stays": "https://www.cryptorefills.com/en/stays",
+            },
+        }
+
+
+class MarketRouter:
+    """Routes shipping search queries to the first matching MarketProvider."""
+
+    def __init__(self, providers: tuple[MarketProvider, ...] | None = None):
+        self._providers = providers if providers is not None else (
+            EbayMarketProvider(),
+            RakutenMarketProvider(),
+            AliExpressMarketProvider(),
+            NaverWebMarketProvider(),
+            StablecoinMarketProvider(),
+            StorefrontMarketProvider(),
+        )
+
+    def search(self, query: SearchQuery) -> dict:
+        query.validate()
+        for provider in self._providers:
+            if provider.supports(query):
+                return provider.search(query)
+        raise ValueError(f"지원하지 않는 시장 {query.market}")
+
+
+def storefront_search(market, keyword, limit):
+    return StorefrontMarketProvider().search(SearchQuery(market, keyword, limit))
 
 
 def naver_web_search(keyword, limit):
@@ -582,7 +1085,11 @@ def ebay(country, keyword, limit, postal_code):
     try:
         credentials = credential("EBAY_CLIENT_ID") + ":" + credential("EBAY_CLIENT_SECRET")
     except ValueError as exc:
-        raise RuntimeError("FCC에서 eBay API 키를 읽을 수 없습니다. 앱 안에서 조회하려면 운영용 EBAY_CLIENT_ID와 EBAY_CLIENT_SECRET을 설정하세요.") from exc
+        msg = (
+            "FCC에서 eBay API 키를 읽을 수 없습니다. "
+            "앱 안에서 조회하려면 운영용 EBAY_CLIENT_ID와 EBAY_CLIENT_SECRET을 설정하세요."
+        )
+        raise RuntimeError(msg) from exc
     basic = base64.b64encode(credentials.encode()).decode()
     token = request_json(
         "https://api.ebay.com/identity/v1/oauth2/token",
@@ -676,40 +1183,63 @@ def aliexpress(keyword, limit):
 
 def search(market, keyword, limit=5, postal_code=None):
     """선택한 판매처의 첫 검색 페이지에서 한국 배송 후보를 조회한다."""
-    if not keyword.strip() or not 1 <= limit <= 30:
-        raise ValueError("검색어와 1~30 사이의 조회 건수가 필요합니다.")
-    if market in EBAY_COUNTRIES and postal_code is not None:
-        if not re.fullmatch(r"[0-9]{5}", postal_code):
-            raise ValueError("eBay 조회에는 한국 우편번호 5자리가 필요합니다.")
-        result = {"market": market, "destination_country": "KR", "items": []}
-        term = keyword
-        try:
-            result["items"] = ebay(market, term, limit, postal_code)
-        except SEARCH_ERRORS as exc:
-            result["errors"] = {"eBay": str(exc)}
-        korean = bool(re.search(r"[가-힣]", keyword))
-        if korean and result["items"]:
-            result["items"] = [row for row in result["items"] if title_matches(row["title"], keyword)]
-        if korean and not result["items"]:
-            try:
-                term = translate_keyword(keyword, MARKET_LANGUAGE.get(market, "EN"))
-                if term.casefold() != keyword.casefold():
-                    result["translated_queries"] = {"eBay": {"language": MARKET_LANGUAGE.get(market, "EN"), "keyword": term}}
-                    if not result.get("errors"):
-                        rows = ebay(market, term, limit, postal_code)
-                        result["items"] = [row for row in rows if title_matches(row["title"], term)]
-            except SEARCH_ERRORS as exc:
-                result.setdefault("errors", {})["eBay 재검색"] = str(exc)
-        result["browser_search"] = {"ebay": f"https://www.{EBAY_DOMAINS[market]}/sch/i.html?" + urlencode({"_nkw": term})}
-        return result
-    if market in ("ALL", "OVERSEAS") or market in STOREFRONTS:
-        return storefront_search(market, keyword, limit)
-    raise ValueError(f"지원하지 않는 시장 {market}")
+    return MarketRouter().search(SearchQuery(market, keyword, limit, postal_code))
+
+
+async def search_storefronts_async(market: str, keyword: str, limit: int = 5, *, transport=None) -> dict:
+    """httpx.AsyncClient + tenacity 연결 풀로 다국가 공개 Shopify 판매처를 비동기 병렬 조회한다."""
+    import sys
+
+    repo_root = str(Path(__file__).resolve().parent.parent)
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+
+    from fcc_commerce.async_collectors import AsyncCommerceCollector, StorefrontTarget
+
+    SearchQuery(market, keyword, limit).validate()
+    if market == "ALL":
+        markets = STOREFRONTS
+    elif market == "OVERSEAS":
+        markets = {c: s for c, s in STOREFRONTS.items() if c != "KR"}
+    elif market in STOREFRONTS:
+        markets = {market: STOREFRONTS[market]}
+    else:
+        raise ValueError(f"비동기 스토어프론트 조회를 지원하지 않는 시장입니다: {market}")
+
+    targets = [
+        StorefrontTarget(market=country, host=host, seller=seller, language="KO")
+        for country, shops in markets.items()
+        for host, seller in shops.items()
+    ]
+    collector = AsyncCommerceCollector(transport=transport)
+    batch = await collector.fetch_shopify_storefronts(targets, keyword, limit=limit)
+    matched = [row for row in batch.items if title_matches(row["title"], keyword)]
+    selected = matched[:limit]
+    result = {
+        "market": market,
+        "destination_country": "KR",
+        "items": selected,
+        "errors": batch.errors,
+        "mode": "async_httpx",
+    }
+    if market in ("ALL", "OVERSEAS", "CN"):
+        result["dispatch_unverified_items"] = [
+            row for row in selected if row["market"] == "CN" and row["dispatch_country"] is None
+        ]
+        result["items"] = [
+            row for row in selected if row["market"] != "CN" or row["dispatch_country"] is not None
+        ]
+    return result
+
+
+CLI_MARKETS = tuple(dict.fromkeys((
+    "ALL", "OVERSEAS", "STABLECOIN", "RAKUTEN", "ALIEXPRESS", "NAVER", *STOREFRONTS, *EBAY_COUNTRIES,
+)))
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("market", choices=("ALL", "OVERSEAS", *STOREFRONTS))
+    parser.add_argument("market", choices=CLI_MARKETS)
     parser.add_argument("keyword")
     parser.add_argument("--postal-code", help="한국 수령지 우편번호 (eBay 필수)")
     parser.add_argument("--limit", type=int, default=5)

@@ -184,6 +184,82 @@ class ProductSearchTests(unittest.TestCase):
         translate.assert_not_called()
         self.assertEqual(result["translated_queries"], {})
 
+    def test_market_router_supports_custom_provider_extension(self):
+        class CustomProvider:
+            def supports(self, query):
+                return query.market == "CUSTOM"
+
+            def search(self, query):
+                return {"market": query.market, "items": [{"title": query.keyword}], "errors": {}}
+
+        router = search_api.MarketRouter(providers=(CustomProvider(), search_api.StorefrontMarketProvider()))
+        result = router.search(search_api.SearchQuery("CUSTOM", "테스트 상품"))
+        self.assertEqual(result["items"], [{"title": "테스트 상품"}])
+
+    def test_universal_open_market_providers_handle_arbitrary_items_and_degrade_gracefully(self):
+        rakuten_item = search_api.offer("Keychron K8 무선 기계식 키보드", "https://item.rakuten.co.jp/shop/k8",
+                                        search_api.money(12800, "JPY"), None, "destination_filter")
+        with patch.object(search_api, "rakuten", return_value=[rakuten_item]):
+            res_rk = search_api.search("RAKUTEN", "기계식 키보드")
+        self.assertEqual(len(res_rk["items"]), 1)
+        self.assertEqual(res_rk["items"][0]["seller"], "Rakuten")
+        self.assertIn("rakuten", res_rk["browser_search"])
+
+        ali_payload = {
+            "market": "CN",
+            "destination_country": "KR",
+            "items": [search_api.offer("스테인리스 보온 텀블러 500ml", "https://aliexpress.com/item/1",
+                                       search_api.money(15000, "KRW"), search_api.money(0, "KRW"),
+                                       "freight_quote", "CN")],
+            "dispatch_unverified_items": [],
+            "shipping_errors": {},
+        }
+        with patch.object(search_api, "aliexpress_search", return_value=ali_payload):
+            res_ae = search_api.search("ALIEXPRESS", "텀블러 500ml")
+        self.assertEqual(res_ae["items"][0]["seller"], "AliExpress")
+        self.assertIn("aliexpress", res_ae["browser_search"])
+
+        naver_payload = {
+            "source": "NAVER 웹문서 검색",
+            "results": [{"title": "<b>캠핑 의자</b> 경량 접이식", "link": "https://smartstore.naver.com/shop/products/1"}],
+        }
+        with patch.object(search_api, "naver_web_search", return_value=naver_payload):
+            res_nv = search_api.search("NAVER", "캠핑 의자")
+        self.assertEqual(res_nv["items"][0]["title"], "캠핑 의자 경량 접이식")
+        self.assertEqual(res_nv["items"][0]["seller"], "smartstore.naver.com")
+
+        # Missing credentials degrade gracefully into errors + browser_search link
+        with patch.object(search_api, "credential", side_effect=ValueError("missing key")):
+            degraded = search_api.search("RAKUTEN", "노이즈 캔슬링 헤드폰")
+        self.assertEqual(degraded["items"], [])
+        self.assertIn("Rakuten", degraded["errors"])
+        self.assertIn("rakuten", degraded["browser_search"])
+
+    def test_danawa_extracts_price_and_translation_uses_cache_and_cli_markets_synced(self):
+        for expected_market in ("RAKUTEN", "ALIEXPRESS", "NAVER", "US", "KR", "ALL", "OVERSEAS"):
+            self.assertIn(expected_market, search_api.CLI_MARKETS)
+
+        link = "https://prod.danawa.com/info/?pcode=999"
+        entries = [{
+            "name": "로지텍 무선 마우스 G304",
+            "url": link,
+            "offers": {"lowPrice": "39,900", "priceCurrency": "KRW"},
+        }]
+        page = '<script type="application/ld+json">' + json.dumps(
+            {"@type": "ItemList", "itemListElement": entries}
+        ) + "</script>"
+        with patch.object(search_api, "urlopen", return_value=io.BytesIO(page.encode())):
+            rows = search_api.danawa_products("로지텍 무선 마우스", 5)
+        self.assertEqual(rows[0]["price"], {"amount": "39900", "currency": "KRW"})
+
+        reply = {"responseStatus": 200, "responseData": {"translatedText": "wireless mouse"}}
+        with patch.object(search_api, "request_json", return_value=reply) as req:
+            first = search_api.translate_keyword("무선 마우스 캐시테스트", "EN")
+            second = search_api.translate_keyword("무선 마우스 캐시테스트", "EN")
+        self.assertEqual(first, "wireless mouse")
+        self.assertEqual(second, "wireless mouse")
+        req.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

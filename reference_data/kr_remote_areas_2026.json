@@ -1,0 +1,63 @@
+{
+  "metadata": {
+    "title": "대한민국 우편번호 기반 제주·도서산간 추가배송비 및 공휴일 기준표",
+    "source_url": "https://www.epost.go.kr/search/zipcode/areacdAddressDown.jsp",
+    "effective_from": "2026-01-01",
+    "last_verified_on": "2026-12-11",
+    "next_review_on": "2027-06-01"
+  },
+  "remote_zones": [
+    {
+      "zone_id": "jeju",
+      "label": "제주특별자치도",
+      "zip_ranges": [[63000, 63644]],
+      "default_surcharge_krw": 3000,
+      "extra_transit_days": 1
+    },
+    {
+      "zone_id": "ulleung",
+      "label": "경북 울릉군",
+      "zip_ranges": [[40200, 40240]],
+      "default_surcharge_krw": 5000,
+      "extra_transit_days": 2
+    },
+    {
+      "zone_id": "ongjin",
+      "label": "인천 옹진군 도서지역",
+      "zip_ranges": [[23100, 23136]],
+      "default_surcharge_krw": 5000,
+      "extra_transit_days": 2
+    },
+    {
+      "zone_id": "shinan",
+      "label": "전남 신안군 도서지역",
+      "zip_ranges": [[58800, 58866]],
+      "default_surcharge_krw": 5000,
+      "extra_transit_days": 2
+    },
+    {
+      "zone_id": "tongyeong_islands",
+      "label": "경남 통영·거제 도서지역",
+      "zip_ranges": [[53000, 53099]],
+      "default_surcharge_krw": 4000,
+      "extra_transit_days": 1
+    }
+  ],
+  "kr_public_holidays_2026": [
+    "2026-01-01",
+    "2026-02-16",
+    "2026-02-17",
+    "2026-02-18",
+    "2026-03-01",
+    "2026-05-05",
+    "2026-05-24",
+    "2026-06-06",
+    "2026-08-15",
+    "2026-09-24",
+    "2026-09-25",
+    "2026-09-26",
+    "2026-10-03",
+    "2026-10-09",
+    "2026-12-25"
+  ]
+}
