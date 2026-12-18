@@ -81,7 +81,7 @@ from fcc_commerce.payment_optimizer import (
     PointAccountState,
     optimize_payment_paths,
 )
-from fcc_commerce.pg_adapters import MockPaymentGateway
+from fcc_commerce.pg_adapters import MockPaymentGateway, MultiRailMockGateway
 from fcc_commerce.pii_guard import analyze_pii_entities, redact_sensitive_text
 from fcc_commerce.price_watcher import PriceWatchEngine
 from fcc_commerce.product_matcher import MatchableItem, cluster_cross_market_items
@@ -274,6 +274,7 @@ class ExecutePaymentBody(BaseModel):
     raw_token: str
     live_quote: LiveQuoteCheck
     pg_behavior: str = "approve"
+    stablecoin_chain: str | None = None
     simulate_post_payment_order_failure: bool = False
 
 
@@ -308,6 +309,16 @@ class FlowQuoteBody(BaseModel):
     budget_krw: int | None = None
     point_policy: PointPolicy = PointPolicy.PRESERVE
     payment_route: str = "card"
+    stablecoin_symbol: str | None = None
+    stablecoin_chain: str | None = None
+    held_stablecoin_balance: Decimal = Decimal("0")
+    topup_fee_bps: int = 50
+    network_gas_krw: int = 300
+
+
+class AdvanceBlocksBody(BaseModel):
+    chain: str = "base_sepolia"
+    blocks: int = Field(default=5, ge=1, le=1000)
 
 
 class WebhookBody(BaseModel):
@@ -375,6 +386,8 @@ class RefundBody(BaseModel):
 class ReconcileBody(BaseModel):
     buyer_id: str
     attempt_id: str | None = None
+    advance_blocks: int = 0
+    chain: str | None = None
 
 
 class ProductMatchBody(BaseModel):
@@ -490,7 +503,7 @@ def create_app(
     engine = OrderWorkflowEngine(db)
     watcher = PriceWatchEngine(db)
     comparator = MarketComparisonEngine()
-    pg = MockPaymentGateway()
+    pg = MultiRailMockGateway()
     flow = UnifiedPurchaseFlowService(db, pg=pg)
     metrics = MetricsRegistry()
 
@@ -822,6 +835,20 @@ def create_app(
             "events": pg.get_debug_trace(order_id=order_id),
         }
 
+    @app.post("/api/v1/debug/onchain/advance-blocks")
+    def api_debug_advance_blocks(body: AdvanceBlocksBody) -> dict[str, Any]:
+        return flow.advance_chain_blocks(body.chain, blocks=body.blocks)
+
+    @app.get("/api/v1/debug/onchain/receipts")
+    def api_debug_onchain_receipts(
+        order_id: str | None = Query(default=None),
+        tx_hash: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        return {
+            "block_numbers": dict(pg.block_numbers),
+            "receipts": flow.get_onchain_receipts(order_id=order_id, tx_hash=tx_hash),
+        }
+
     @app.get("/api/v1/orders")
     def api_list_orders(
         buyer_id: str = Query(...),
@@ -881,7 +908,10 @@ def create_app(
     ) -> dict[str, Any]:
         _enforce_trade_auth(body.buyer_id, authorization, x_api_key, scope="trade")
         prev_behavior = pg.next_behavior
+        prev_chain = pg.next_chain
         pg.next_behavior = body.pg_behavior
+        if body.stablecoin_chain is not None:
+            pg.next_chain = body.stablecoin_chain
         try:
             outcome = engine.execute_approved_payment(
                 buyer_id=body.buyer_id,
@@ -898,6 +928,7 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         finally:
             pg.next_behavior = prev_behavior
+            pg.next_chain = prev_chain
 
     @app.post("/api/v1/orders/{order_id}/cancel")
     def api_cancel_order(
@@ -998,6 +1029,8 @@ def create_app(
                 buyer_id=body.buyer_id,
                 order_id=order_id,
                 attempt_id=body.attempt_id,
+                advance_blocks=body.advance_blocks,
+                chain=body.chain,
             )
             return res.outcome.model_dump(mode="json")
         except PermissionError as exc:

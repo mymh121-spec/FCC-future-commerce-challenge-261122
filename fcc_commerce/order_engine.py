@@ -586,6 +586,8 @@ class OrderWorkflowEngine:
                 )
 
             if pg_reply.outcome == PgOutcome.TIMEOUT:
+                if pg_reply.tx_id:
+                    db_attempt.tx_id = pg_reply.tx_id
                 db_attempt.status = "RESULT_PENDING"
                 db_attempt.error_message = pg_reply.message
                 db_order.status = "RESULT_PENDING"
@@ -594,8 +596,8 @@ class OrderWorkflowEngine:
                     buyer_id=buyer_id,
                     order_id=order_id,
                     action="PAYMENT_RESULT_PENDING",
-                    summary="PG 응답 지연 — 결과 확인 중 전환",
-                    details={"idempotency_key": idempotency_key},
+                    summary="PG/온체인 응답 지연 — 결과 확인 중 전환",
+                    details={"idempotency_key": idempotency_key, "tx_id": pg_reply.tx_id},
                 )
                 session.commit()
                 return PaymentExecutionOutcome(
@@ -603,7 +605,9 @@ class OrderWorkflowEngine:
                     attempt_id=attempt_id,
                     idempotency_key=idempotency_key,
                     status="RESULT_PENDING",
-                    message="결제 응답이 지연되어 '결과 확인 중'으로 전환했습니다. 거래 조회 후 처리합니다.",
+                    tx_id=pg_reply.tx_id,
+                    message=pg_reply.message
+                    or "결제 응답이 지연되어 '결과 확인 중'으로 전환했습니다. 거래 조회 후 처리합니다.",
                 )
 
             if pg_reply.outcome == PgOutcome.ADDITIONAL_AUTH_REQUIRED:
@@ -621,6 +625,8 @@ class OrderWorkflowEngine:
                     message="추가 본인 인증(OTP/3DS)을 완료해 주세요.",
                 )
 
+            if pg_reply.tx_id:
+                db_attempt.tx_id = pg_reply.tx_id
             db_attempt.status = "FAILED"
             db_attempt.error_message = pg_reply.message
             db_order.status = "PAYMENT_FAILED"
@@ -630,6 +636,7 @@ class OrderWorkflowEngine:
                 attempt_id=attempt_id,
                 idempotency_key=idempotency_key,
                 status="PAYMENT_FAILED",
+                tx_id=pg_reply.tx_id,
                 message=f"결제 거절: {pg_reply.message}",
             )
 
@@ -702,7 +709,8 @@ class OrderWorkflowEngine:
                 attempt_id=attempt_id,
                 idempotency_key=idem_key,
                 status="RESULT_PENDING",
-                message="PG에 거래가 아직 접수되지 않았거나 처리 중입니다.",
+                tx_id=queried.tx_id or existing_tx,
+                message=queried.message or "PG에 거래가 아직 접수되지 않았거나 처리 중입니다.",
             )
 
     def process_payment_webhook(

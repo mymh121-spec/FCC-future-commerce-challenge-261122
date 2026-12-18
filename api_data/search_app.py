@@ -1347,7 +1347,47 @@ def render_unified_e2e_flow_tab(owner: str | None = None):
     with q4:
         pol_map = {"보존(preserve)": PointPolicy.PRESERVE, "현금최소화(minimize_cash)": PointPolicy.MINIMIZE_CASH, "미지정": PointPolicy.UNSPECIFIED}
         pol_label = st.selectbox("포인트 정책", list(pol_map), key="e2e_policy")
-        pay_route = st.selectbox("결제 수단", ["card", "bank_transfer", "usdc_base_sepolia"], key="e2e_pay_route")
+        route_options = [
+            "card",
+            "bank_transfer",
+            "usdc_base_sepolia",
+            "usdc_base",
+            "usdt_polygon",
+            "usdt_ethereum",
+            "eurc_base",
+            "eurc_ethereum",
+            "jpyc_polygon",
+            "jpyc_base_sepolia",
+        ]
+        default_route_map = {
+            "USDC": "usdc_base_sepolia",
+            "USDT": "usdt_polygon",
+            "EURC": "eurc_base",
+            "JPYC": "jpyc_polygon",
+        }
+        default_route = default_route_map.get(selected_offer.currency.upper(), "card")
+        pay_route = st.selectbox(
+            "결제 수단 (법정통화 / USDC·USDT·EURC·JPYC)",
+            route_options,
+            index=route_options.index(default_route),
+            key=f"e2e_pay_route_{selected_offer.candidate_id}",
+        )
+
+    is_sc_quote = selected_offer.currency.upper() in {"USDC", "USDT", "EURC", "JPYC"} or pay_route.startswith(
+        ("usdc_", "usdt_", "eurc_", "jpyc_")
+    )
+    sc_held = Decimal("0")
+    sc_topup_bps = 50
+    sc_gas_krw = 300
+    if is_sc_quote:
+        sc1, sc2, sc3 = st.columns(3)
+        with sc1:
+            sc_held_val = st.number_input("보유 스테이블코인 잔고", min_value=0.0, value=0.0, step=10.0, key="e2e_sc_held")
+            sc_held = Decimal(str(sc_held_val))
+        with sc2:
+            sc_topup_bps = int(st.number_input("부족분 충전 수수료(bps)", min_value=0, max_value=500, value=50, step=10, key="e2e_sc_bps"))
+        with sc3:
+            sc_gas_krw = int(st.number_input("네트워크 가스비(원)", min_value=0, value=300, step=100, key="e2e_sc_gas"))
 
     try:
         quote = flow.build_quote(
@@ -1363,13 +1403,42 @@ def render_unified_e2e_flow_tab(owner: str | None = None):
             budget_krw=int(budget_krw) if budget_krw > 0 else None,
             point_policy=pol_map[pol_label],
             payment_route=pay_route,
+            held_stablecoin_balance=sc_held,
+            topup_fee_bps=sc_topup_bps,
+            network_gas_krw=sc_gas_krw,
         )
         qm1, qm2, qm3, qm4 = st.columns(4)
         qm1.metric("상품+배송 기본(원)", f"{quote.item_subtotal_krw + quote.base_shipping_krw:,}원")
         qm2.metric("도서산간 / 관부가세", f"+{quote.remote_surcharge_krw:,}원 / {quote.estimated_import_tax_krw:,}원")
         qm3.metric("최적화 최종 현금결제", f"{quote.final_cash_krw:,}원")
         qm4.metric("사용 포인트", f"{quote.final_points_used_krw:,}P")
-        st.caption(f"배송 권역: {quote.zone_label} | 통화: {quote.currency} ({quote.final_amount_minor:,} minor)")
+        st.caption(f"배송 권역: {quote.zone_label} | 통화: {quote.currency} ({quote.final_amount_minor:,} minor) | 경로: {quote.payment_route}")
+
+        sc_info = quote.debug_breakdown.get("stablecoin")
+        if sc_info:
+            st.info(
+                f"온체인 결제 규격: **{sc_info['token_symbol']}** on **{sc_info['chain']}** "
+                f"(chainId={sc_info['chain_id']}, decimals={sc_info['onchain_decimals']}, "
+                f"최소 컨펌={sc_info['required_confirmations']}) | "
+                f"컨트랙트 `{sc_info['contract_address']}` | "
+                f"예상 온체인 raw=`{sc_info['expected_onchain_raw']}`"
+            )
+            if sc_info.get("comparison_paths"):
+                st.dataframe(
+                    pd.DataFrame(
+                        [
+                            {
+                                "방식": p["label"],
+                                "통화/토큰": p["currency_or_token"],
+                                "총액(원)": p["total_krw"],
+                                "설명": p["explanation"],
+                            }
+                            for p in sc_info["comparison_paths"]
+                        ]
+                    ),
+                    use_container_width=True,
+                    hide_index=True,
+                )
 
         opt_rows = [
             {
@@ -1466,9 +1535,24 @@ def render_unified_e2e_flow_tab(owner: str | None = None):
                     key=f"e2e_live_krw_{picked_oid}",
                     help="승인 한도보다 높이면 PRICE_DRIFT_EXCEEDED 재승인 차단 디버깅 가능",
                 )
+                is_sc_order = detail.currency.upper() in {"USDC", "USDT", "EURC", "JPYC"}
+                behavior_choices = (
+                    [
+                        "confirmed",
+                        "pending_confirmations",
+                        "require_auth",
+                        "reverted",
+                        "underpaid",
+                        "wrong_contract",
+                        "wrong_recipient",
+                        "timeout_before_charge",
+                    ]
+                    if is_sc_order
+                    else ["approve", "timeout_after_charge", "timeout_before_charge", "require_auth", "decline"]
+                )
                 pg_behavior = st.selectbox(
-                    "모의 PG 응답 시뮬레이션",
-                    ["approve", "timeout_after_charge", "timeout_before_charge", "require_auth", "decline"],
+                    "모의 온체인/PG 응답 시뮬레이션" if is_sc_order else "모의 PG 응답 시뮬레이션",
+                    behavior_choices,
                     key=f"e2e_pg_beh_{picked_oid}",
                 )
             with p2:
@@ -1502,15 +1586,22 @@ def render_unified_e2e_flow_tab(owner: str | None = None):
                     except (ValueError, PermissionError) as exc:
                         st.error(f"실행 차단: {exc}")
 
-    # 지연 거래 대조 / 3DS 추가 인증 완료
+    # 지연 거래 대조 / 온체인 블록 전진 / 3DS·지갑 서명 완료
     if detail.status == "RESULT_PENDING":
-        rc1, rc2 = st.columns(2)
-        with rc1:
-            if st.button("PG 거래 대조(Reconcile) 실행", type="primary", key=f"e2e_reconcile_{picked_oid}"):
+        is_sc_pending = detail.currency.upper() in {"USDC", "USDT", "EURC", "JPYC"}
+        rc_cols = st.columns(3 if is_sc_pending else 2)
+        with rc_cols[0]:
+            if st.button("거래 대조(Reconcile) 실행", type="primary", key=f"e2e_reconcile_{picked_oid}"):
                 r = flow.reconcile_payment(buyer_id=buyer_id, order_id=picked_oid)
                 st.info(f"대조 결과({r.outcome.status}): {r.outcome.message}")
                 st.rerun()
-        with rc2:
+        if is_sc_pending:
+            with rc_cols[1]:
+                if st.button("가상 블록 +12 채굴 후 대조", key=f"e2e_mine_reconcile_{picked_oid}"):
+                    r = flow.reconcile_payment(buyer_id=buyer_id, order_id=picked_oid, advance_blocks=12)
+                    st.success(f"블록 전진 대조 결과({r.outcome.status}): {r.outcome.message}")
+                    st.rerun()
+        with rc_cols[-1]:
             if st.button("중복 웹훅 2회 발송 디버그", key=f"e2e_webhook_{picked_oid}"):
                 evt_id = f"evt_dbg_{picked_oid}"
                 w1 = flow.deliver_mock_webhook(order_id=picked_oid, event_id=evt_id, tx_id=f"tx_wh_{picked_oid}")
@@ -1519,13 +1610,21 @@ def render_unified_e2e_flow_tab(owner: str | None = None):
                 st.rerun()
 
     if detail.status == "ADDITIONAL_AUTH_REQUIRED":
+        is_sc_auth = detail.currency.upper() in {"USDC", "USDT", "EURC", "JPYC"}
         ac1, ac2 = st.columns(2)
         with ac1:
-            if st.button("3DS/OTP 추가 인증 승인 완료", type="primary", key=f"e2e_auth_ok_{picked_oid}"):
+            if st.button(
+                "지갑 서명 승인 완료 (온체인 브로드캐스트)" if is_sc_auth else "3DS/OTP 추가 인증 승인 완료",
+                type="primary",
+                key=f"e2e_auth_ok_{picked_oid}",
+            ):
                 flow.complete_additional_auth(buyer_id=buyer_id, order_id=picked_oid, approve=True)
                 st.rerun()
         with ac2:
-            if st.button("3DS/OTP 추가 인증 거절", key=f"e2e_auth_no_{picked_oid}"):
+            if st.button(
+                "지갑 서명 거절" if is_sc_auth else "3DS/OTP 추가 인증 거절",
+                key=f"e2e_auth_no_{picked_oid}",
+            ):
                 flow.complete_additional_auth(buyer_id=buyer_id, order_id=picked_oid, approve=False)
                 st.rerun()
 
@@ -1587,11 +1686,15 @@ def render_unified_e2e_flow_tab(owner: str | None = None):
                     hide_index=True,
                 )
         with t_col2:
-            st.markdown("**모의 PG 호출 트레이스**")
+            st.markdown("**모의 PG / 온체인 호출 트레이스**")
             if snap["pg_debug_trace"]:
                 st.dataframe(pd.DataFrame(snap["pg_debug_trace"]), use_container_width=True, hide_index=True)
             else:
                 st.caption("아직 모의 PG 호출 이력이 없습니다.")
+        if snap.get("onchain_receipts"):
+            st.markdown("**가상 온체인 ERC-20 영수증 & ABI 검증 결과**")
+            st.caption(f"현재 가상 체인 블록 높이: {snap.get('chain_block_numbers', {})}")
+            st.json(snap["onchain_receipts"])
         st.json(snap["order_detail"])
 
 

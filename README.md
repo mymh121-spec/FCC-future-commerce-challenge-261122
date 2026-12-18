@@ -77,16 +77,19 @@
 실제 PG 연동 없이 **검색 → 견적·결제 최적화 → 주문 생성 → 승인 발급/취소 → 가상 결제(장애/3DS/가격 변동/지연 대조) → 부분·전액 환불 및 정산**까지 한 흐름으로 검증·디버깅할 수 있는 통합 레이어를 제공한다.
 
 - **통합 서비스**: `fcc_commerce/purchase_flow.py` (`UnifiedPurchaseFlowService`)
-- **가상 PG 트레이스 & 장애 주입**: `fcc_commerce/pg_adapters.py` (`MockPaymentGateway`: `succeed`, `require_auth`, `fail`, `timeout_after_charge`, `next_refund_behavior`, `complete_auth`, `get_debug_trace`)
+- **가상 PG · 온체인 스테이블코인 시뮬레이터**: `fcc_commerce/pg_adapters.py` (`MockPaymentGateway`, `MockStablecoinGateway`, `MultiRailMockGateway`) + `fcc_commerce/onchain_verifier.py`
+  - 지원 스테이블코인 4종: **USDC** (`base_sepolia`/`base`/`polygon`/`ethereum`), **USDT** (`polygon`/`ethereum`/`base_sepolia`), **EURC** (`base`/`ethereum`/`base_sepolia`), **JPYC** (`polygon`/`base_sepolia`, 주문 0자리 ↔ 온체인 18자리 자동 변환)
+  - 장애·온체인 시뮬레이션: `confirmed`, `pending_confirmations`(가상 블록 채굴 전진 후 `reconcile` 확정), `require_auth`(3DS/지갑 서명), `reverted`, `underpaid`, `wrong_contract`, `wrong_recipient`, `next_refund_behavior="fail"`(역송금 환불 revert 재시도)
 - **CLI 원스톱 디버그 실행**:
   ```bash
   python -m fcc_commerce.cli e2e-flow --pg-behavior timeout_after_charge --refund-ratio 0.5
-  python -m fcc_commerce.cli e2e-flow --pg-behavior require_auth --price-drift-krw 2000 --refund-ratio 1.0
+  python -m fcc_commerce.cli e2e-flow --market STABLECOIN --query JPYC --pg-behavior pending_confirmations --advance-blocks 12 --refund-ratio 0.5
+  python -m fcc_commerce.cli e2e-flow --market STABLECOIN --query EURC --pg-behavior underpaid
   ```
 - **FastAPI REST 엔드포인트 (`fcc_commerce/api_server.py`) & SDK (`fcc_commerce/api_client.py`)**:
   - `POST /api/v1/flow/search`, `POST /api/v1/flow/quote`
   - `GET /api/v1/orders`, `GET /api/v1/orders/{order_id}/detail`
   - `POST /api/v1/orders/{order_id}/cancel`, `POST /api/v1/orders/{order_id}/complete-auth`
   - `POST /api/v1/orders/{order_id}/execute`, `/reconcile`, `/refund`
-  - `GET /api/v1/debug/pg-trace`
+  - `GET /api/v1/debug/pg-trace`, `POST /api/v1/debug/onchain/advance-blocks`, `GET /api/v1/debug/onchain/receipts`
 - **Streamlit UI (`api_data/search_app.py`)**: `통합 E2E 구매 · 가상 결제 디버거` 탭에서 6단계 전체 상태, 주문별 잔여 환불 가능액, PG 호출 트레이스 및 감사 로그를 한 화면에서 확인·제어할 수 있다.

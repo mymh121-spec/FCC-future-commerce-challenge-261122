@@ -59,9 +59,25 @@ def main(argv: list[str] | None = None) -> int:
     p_e2e.add_argument("--buyer-id", default="buyer-debug")
     p_e2e.add_argument(
         "--pg-behavior",
-        choices=("approve", "timeout_after_charge", "require_auth", "decline"),
+        choices=(
+            "approve",
+            "confirmed",
+            "timeout_after_charge",
+            "pending_confirmations",
+            "require_auth",
+            "decline",
+            "reverted",
+            "underpaid",
+            "wrong_contract",
+            "wrong_recipient",
+        ),
         default="approve",
     )
+    p_e2e.add_argument("--payment-route", default="card", help="결제 수단 (card | stablecoin | usdc_base_sepolia 등)")
+    p_e2e.add_argument("--stablecoin-symbol", default=None, choices=("USDC", "USDT", "EURC", "JPYC"))
+    p_e2e.add_argument("--stablecoin-chain", default=None, choices=("base_sepolia", "base", "polygon", "ethereum"))
+    p_e2e.add_argument("--held-stablecoin", type=Decimal, default=Decimal("0"), help="보유 스테이블코인 잔고")
+    p_e2e.add_argument("--advance-blocks", type=int, default=12, help="온체인 컨펌 대기 해소 시 전진할 가상 블록 수")
     p_e2e.add_argument("--price-drift-krw", type=int, default=0, help="승인 후 가격 상승 시뮬레이션(+원)")
     p_e2e.add_argument("--refund-ratio", type=float, default=0.5, help="확정 후 환불 비율 (0~1, 0이면 환불 생략)")
     sub.add_parser("kms-rotate-demo", help="다중 버전 KMS 키 회전 및 DEK 재래핑·타 주문 차단 데모 실행")
@@ -149,6 +165,10 @@ def main(argv: list[str] | None = None) -> int:
                 actual_points=3000,
                 budget_krw=search_res.parsed_request.budget_krw,
                 point_policy=search_res.parsed_request.point_policy,
+                payment_route=args.payment_route,
+                stablecoin_symbol=args.stablecoin_symbol,
+                stablecoin_chain=args.stablecoin_chain,
+                held_stablecoin_balance=args.held_stablecoin,
             )
             order_detail = svc.create_order_from_quote(buyer_id=args.buyer_id, quote=quote)
             apr = svc.issue_approval(buyer_id=args.buyer_id, order_id=order_detail.order_id)
@@ -158,12 +178,15 @@ def main(argv: list[str] | None = None) -> int:
                 raw_token=apr.raw_token,
                 live_total_krw=quote.final_cash_krw + args.price_drift_krw,
                 pg_behavior=args.pg_behavior,
+                stablecoin_chain=args.stablecoin_chain,
             )
             followup = None
             if pay_res.outcome.status == "RESULT_PENDING":
                 followup = svc.reconcile_payment(
                     buyer_id=args.buyer_id,
                     order_id=order_detail.order_id,
+                    advance_blocks=args.advance_blocks,
+                    chain=args.stablecoin_chain,
                 ).outcome.model_dump(mode="json")
             elif pay_res.outcome.status == "ADDITIONAL_AUTH_REQUIRED":
                 followup = svc.complete_additional_auth(

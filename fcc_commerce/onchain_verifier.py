@@ -1,4 +1,4 @@
-"""멀티체인 ERC-20 스테이블코인(USDC·EURC·JPYC) 온체인 영수증·ABI 로그·컨펌 깊이 검증기.
+"""멀티체인 ERC-20 스테이블코인(USDC·USDT·EURC·JPYC) 온체인 영수증·ABI 로그·컨펌 깊이 검증기.
 
 - eth_abi가 설치된 경우 표준 ABI 디코더를 사용하고, 미설치 환경에서는 32바이트 EVM 워드 폴백 디코더로 동일하게 검증한다.
 - Base / Base Sepolia / Polygon / Ethereum 주요 스테이블코인 공식 컨트랙트와 최소 컨펌 기준을 내장한다.
@@ -32,6 +32,15 @@ class TokenContractSpec:
     default_min_confirmations: int
 
 
+STABLECOIN_SYMBOLS: frozenset[str] = frozenset({"USDC", "USDT", "EURC", "JPYC"})
+
+DEFAULT_CHAIN_BY_TOKEN: dict[str, str] = {
+    "USDC": "base_sepolia",
+    "USDT": "polygon",
+    "EURC": "base",
+    "JPYC": "polygon",
+}
+
 STABLECOIN_CONTRACTS: dict[tuple[str, str], TokenContractSpec] = {
     ("base_sepolia", "USDC"): TokenContractSpec(
         chain="base_sepolia",
@@ -39,6 +48,30 @@ STABLECOIN_CONTRACTS: dict[tuple[str, str], TokenContractSpec] = {
         symbol="USDC",
         contract_address="0x036CbD53842c5426634e7929541eC2318f3dCF7e",
         decimals=6,
+        default_min_confirmations=2,
+    ),
+    ("base_sepolia", "USDT"): TokenContractSpec(
+        chain="base_sepolia",
+        chain_id=84532,
+        symbol="USDT",
+        contract_address="0x50c5725949A6F0c72E6C4a641F24049A917DB0Cb",
+        decimals=6,
+        default_min_confirmations=2,
+    ),
+    ("base_sepolia", "EURC"): TokenContractSpec(
+        chain="base_sepolia",
+        chain_id=84532,
+        symbol="EURC",
+        contract_address="0x808456652fdb597867f38412077A9182bf77359F",
+        decimals=6,
+        default_min_confirmations=2,
+    ),
+    ("base_sepolia", "JPYC"): TokenContractSpec(
+        chain="base_sepolia",
+        chain_id=84532,
+        symbol="JPYC",
+        contract_address="0x431D5dfDf1159E57c338646159C6825d94F155F9",
+        decimals=18,
         default_min_confirmations=2,
     ),
     ("base", "USDC"): TokenContractSpec(
@@ -65,6 +98,14 @@ STABLECOIN_CONTRACTS: dict[tuple[str, str], TokenContractSpec] = {
         decimals=6,
         default_min_confirmations=12,
     ),
+    ("polygon", "USDT"): TokenContractSpec(
+        chain="polygon",
+        chain_id=137,
+        symbol="USDT",
+        contract_address="0xc2132D05D31c914a87C6611C10748AEb04B58e8F",
+        decimals=6,
+        default_min_confirmations=12,
+    ),
     ("polygon", "JPYC"): TokenContractSpec(
         chain="polygon",
         chain_id=137,
@@ -81,6 +122,14 @@ STABLECOIN_CONTRACTS: dict[tuple[str, str], TokenContractSpec] = {
         decimals=6,
         default_min_confirmations=3,
     ),
+    ("ethereum", "USDT"): TokenContractSpec(
+        chain="ethereum",
+        chain_id=1,
+        symbol="USDT",
+        contract_address="0xdAC17F958D2ee523a2206206994597C13D831ec7",
+        decimals=6,
+        default_min_confirmations=3,
+    ),
     ("ethereum", "EURC"): TokenContractSpec(
         chain="ethereum",
         chain_id=1,
@@ -90,6 +139,63 @@ STABLECOIN_CONTRACTS: dict[tuple[str, str], TokenContractSpec] = {
         default_min_confirmations=3,
     ),
 }
+
+
+def default_chain_for_token(token_symbol: str) -> str:
+    return DEFAULT_CHAIN_BY_TOKEN.get(token_symbol.strip().upper(), "base_sepolia")
+
+
+def supported_chains_for_token(token_symbol: str) -> list[str]:
+    sym = token_symbol.strip().upper()
+    return [chain for (chain, token) in STABLECOIN_CONTRACTS if token == sym]
+
+
+def order_minor_to_onchain_raw(amount_minor: int, token_symbol: str, chain: str) -> int:
+    """주문 최소 단위(예: JPYC 0자리, USDC/USDT/EURC 6자리)를 온체인 ERC-20 raw 정수로 변환한다."""
+    from fcc_commerce.models import minor_decimals
+
+    sym = token_symbol.strip().upper()
+    chain_key = chain.strip().lower()
+    spec = STABLECOIN_CONTRACTS.get((chain_key, sym))
+    onchain_decimals = spec.decimals if spec is not None else minor_decimals(sym)
+    order_decimals = minor_decimals(sym)
+    diff = onchain_decimals - order_decimals
+    if diff >= 0:
+        return int(amount_minor) * (10**diff)
+    return int(Decimal(amount_minor) / (Decimal(10) ** (-diff)))
+
+
+def build_mock_erc20_receipt(
+    *,
+    tx_hash: str,
+    contract_address: str,
+    sender: str,
+    recipient: str,
+    amount_raw: int,
+    block_number: int,
+    succeeded: bool = True,
+) -> dict[str, Any]:
+    """로컬 가상 온체인 디버깅용 표준 EVM JSON-RPC eth_getTransactionReceipt 객체를 생성한다."""
+    topic_from = "0x" + _norm_addr(sender)[2:].zfill(64)
+    topic_to = "0x" + _norm_addr(recipient)[2:].zfill(64)
+    data_hex = "0x" + max(0, int(amount_raw)).to_bytes(32, "big").hex()
+    logs = (
+        [
+            {
+                "address": _norm_addr(contract_address),
+                "topics": [ERC20_TRANSFER_TOPIC0, topic_from, topic_to],
+                "data": data_hex,
+            }
+        ]
+        if succeeded
+        else []
+    )
+    return {
+        "transactionHash": tx_hash,
+        "status": "0x1" if succeeded else "0x0",
+        "blockNumber": hex(int(block_number)),
+        "logs": logs,
+    }
 
 
 class DecodedErc20Transfer(BaseModel):

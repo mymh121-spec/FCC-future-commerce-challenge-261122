@@ -288,6 +288,7 @@ class FccApiClient:
         raw_token: str,
         live_quote: dict[str, Any],
         pg_behavior: str = "approve",
+        stablecoin_chain: str | None = None,
         simulate_post_payment_order_failure: bool = False,
         headers: dict[str, str] | None = None,
     ) -> dict[str, Any]:
@@ -298,6 +299,7 @@ class FccApiClient:
                 "raw_token": raw_token,
                 "live_quote": live_quote,
                 "pg_behavior": pg_behavior,
+                "stablecoin_chain": stablecoin_chain,
                 "simulate_post_payment_order_failure": simulate_post_payment_order_failure,
             },
             headers=headers,
@@ -311,11 +313,18 @@ class FccApiClient:
         *,
         buyer_id: str,
         attempt_id: str | None = None,
+        advance_blocks: int = 0,
+        chain: str | None = None,
         headers: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         resp = self._client.post(
             f"/api/v1/orders/{order_id}/reconcile",
-            json={"buyer_id": buyer_id, "attempt_id": attempt_id},
+            json={
+                "buyer_id": buyer_id,
+                "attempt_id": attempt_id,
+                "advance_blocks": advance_blocks,
+                "chain": chain,
+            },
             headers=headers,
         )
         resp.raise_for_status()
@@ -382,6 +391,29 @@ class FccApiClient:
     def pg_debug_trace(self, *, order_id: str | None = None) -> dict[str, Any]:
         params = {"order_id": order_id} if order_id else {}
         resp = self._client.get("/api/v1/debug/pg-trace", params=params)
+        resp.raise_for_status()
+        return resp.json()
+
+    def advance_onchain_blocks(self, chain: str = "base_sepolia", blocks: int = 5) -> dict[str, Any]:
+        resp = self._client.post(
+            "/api/v1/debug/onchain/advance-blocks",
+            json={"chain": chain, "blocks": blocks},
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    def onchain_debug_receipts(
+        self,
+        *,
+        order_id: str | None = None,
+        tx_hash: str | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, str] = {}
+        if order_id:
+            params["order_id"] = order_id
+        if tx_hash:
+            params["tx_hash"] = tx_hash
+        resp = self._client.get("/api/v1/debug/onchain/receipts", params=params)
         resp.raise_for_status()
         return resp.json()
 

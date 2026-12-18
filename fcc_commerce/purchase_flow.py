@@ -18,10 +18,16 @@ from pydantic import BaseModel, Field
 
 from fcc_commerce.bridge import offer_dict_to_canonical
 from fcc_commerce.cart_session import CartSessionManager, QuoteBinding
-from fcc_commerce.cross_border import estimate_korean_import_tax
+from fcc_commerce.cross_border import compare_overseas_payment_paths, estimate_korean_import_tax
 from fcc_commerce.kr_shipping_rules import estimate_kr_domestic_shipping
 from fcc_commerce.models import CanonicalCandidate, FulfillmentRoute, PointPolicy, to_minor_units
 from fcc_commerce.nl_parser import ParsedPurchaseRequest, parse_purchase_request
+from fcc_commerce.onchain_verifier import (
+    STABLECOIN_CONTRACTS,
+    STABLECOIN_SYMBOLS,
+    default_chain_for_token,
+    order_minor_to_onchain_raw,
+)
 from fcc_commerce.order_engine import (
     ApprovalIssuance,
     LiveQuoteCheck,
@@ -38,7 +44,7 @@ from fcc_commerce.payment_optimizer import (
     PointAccountState,
     optimize_payment_paths,
 )
-from fcc_commerce.pg_adapters import MockPaymentGateway
+from fcc_commerce.pg_adapters import MockPaymentGateway, MultiRailMockGateway
 from fcc_commerce.repository import CommerceDatabase
 from fcc_commerce.settlement import SettlementReport, generate_settlement_report
 
@@ -63,6 +69,9 @@ def load_offline_rates_snapshot() -> dict[str, Any]:
         },
         "stablecoins": {
             "USDC": {"peg_currency": "USD", "krw_per_unit": "1402"},
+            "USDT": {"peg_currency": "USD", "krw_per_unit": "1403"},
+            "EURC": {"peg_currency": "EUR", "krw_per_unit": "1525"},
+            "JPYC": {"peg_currency": "JPY", "krw_per_unit": "9.35"},
         },
         "errors": {},
     }
@@ -149,7 +158,7 @@ def builtin_mock_storefront_offers() -> list[dict[str, Any]]:
         },
         {
             "market": "STABLECOIN",
-            "seller": "CryptoShop USDC",
+            "seller": "Coinbase Shop (USDC)",
             "title": "소니 WH-1000XM5 (USDC 스테이블코인 결제 지원)",
             "url": "https://mock-sc.example.test/wh1000xm5-usdc",
             "dispatch_country": "US",
@@ -158,7 +167,50 @@ def builtin_mock_storefront_offers() -> list[dict[str, Any]]:
             "shipping": {"amount": "15.00", "currency": "USDC"},
             "category": "electronics",
             "model_code": "WH-1000XM5",
-            "keywords": ["헤드폰", "소니", "wh-1000xm5", "usdc", "스테이블코인"],
+            "merchant_tokens": ["USDC"],
+            "keywords": ["헤드폰", "소니", "wh-1000xm5", "usdc", "스테이블코인", "coinbase"],
+        },
+        {
+            "market": "STABLECOIN",
+            "seller": "CryptoRefills KR (USDT)",
+            "title": "네이버페이 포인트 기프트카드 70,000원권 (USDT 이메일 발송)",
+            "url": "https://mock-sc.example.test/naverpay-gift-usdt",
+            "dispatch_country": "KR",
+            "availability": "in_stock",
+            "price": {"amount": "50.00", "currency": "USDT"},
+            "shipping": {"amount": "0.00", "currency": "USDT"},
+            "category": "gift_card",
+            "model_code": "NPAY-70K-USDT",
+            "merchant_tokens": ["USDT"],
+            "keywords": ["기프트카드", "상품권", "네이버페이", "usdt", "테더", "스테이블코인", "cryptorefills"],
+        },
+        {
+            "market": "STABLECOIN",
+            "seller": "KStore EU (EURC)",
+            "title": "Lamy 2000 만년필 F닙 (EURC 결제 · 유럽 배대지)",
+            "url": "https://mock-sc.example.test/lamy2000-eurc",
+            "dispatch_country": "EE",
+            "availability": "in_stock",
+            "price": {"amount": "120.00", "currency": "EURC"},
+            "shipping": {"amount": "18.00", "currency": "EURC"},
+            "category": "stationery",
+            "model_code": "LAMY-2000-F",
+            "merchant_tokens": ["EURC"],
+            "keywords": ["만년필", "라미", "lamy", "eurc", "유로", "스테이블코인", "kstore"],
+        },
+        {
+            "market": "STABLECOIN",
+            "seller": "JPYC EC (JPYC)",
+            "title": "발뮤다 더 토스터 프로 K11A (JPYC Polygon 결제)",
+            "url": "https://mock-sc.example.test/balmuda-k11a-jpyc",
+            "dispatch_country": "JP",
+            "availability": "in_stock",
+            "price": {"amount": "12800", "currency": "JPYC"},
+            "shipping": {"amount": "1200", "currency": "JPYC"},
+            "category": "electronics",
+            "model_code": "K11A-JP",
+            "merchant_tokens": ["JPYC"],
+            "keywords": ["토스터", "발뮤다", "일본", "jpyc", "엔화", "스테이블코인", "polygon"],
         },
     ]
     return offers
@@ -240,12 +292,12 @@ class UnifiedPurchaseFlowService:
         self,
         db: CommerceDatabase,
         *,
-        pg: MockPaymentGateway | None = None,
+        pg: MockPaymentGateway | MultiRailMockGateway | None = None,
         rates: dict[str, Any] | None = None,
     ):
         self.db = db
         self.engine = OrderWorkflowEngine(db)
-        self.pg = pg or MockPaymentGateway()
+        self.pg: Any = pg or MultiRailMockGateway()
         self.rates = rates or load_offline_rates_snapshot()
         self._sessions: dict[str, CartSessionManager] = {}
         self._quotes: dict[str, FlowQuoteResult] = {}
@@ -371,9 +423,14 @@ class UnifiedPurchaseFlowService:
         budget_krw: int | None = None,
         point_policy: PointPolicy = PointPolicy.PRESERVE,
         payment_route: str = "card",
+        stablecoin_symbol: str | None = None,
+        stablecoin_chain: str | None = None,
+        held_stablecoin_balance: Decimal = Decimal("0"),
+        topup_fee_bps: int = 50,
+        network_gas_krw: int = 300,
         now: datetime | None = None,
     ) -> FlowQuoteResult:
-        """선택된 검색 후보에 배송지 도서산간·해외 관부가세·쿠폰·포인트 최적화를 적용한 견적을 생성한다."""
+        """선택된 검색 후보에 배송지 도서산간·해외 관부가세·쿠폰·포인트·스테이블코인 비용 최적화를 적용한 견적을 생성한다."""
         if not (len(postal_code) == 5 and postal_code.isdigit()):
             raise ValueError("한국 수령지 우편번호 5자리가 필요합니다.")
         if quantity < 1:
@@ -382,6 +439,12 @@ class UnifiedPurchaseFlowService:
         ts = now or datetime.now(timezone.utc)
         cand = offer_dict_to_canonical(offer, rates_payload=self.rates, requested_quantity=quantity)
         fx_map = {q.base_currency.upper(): q.rate for q in cand.fx_rates}
+        for sym, entry in (self.rates.get("fiat") or {}).items():
+            if entry and entry.get("krw_per_unit") is not None:
+                fx_map.setdefault(sym.upper(), Decimal(str(entry["krw_per_unit"])))
+        for sym, entry in (self.rates.get("stablecoins") or {}).items():
+            if entry and entry.get("krw_per_unit") is not None:
+                fx_map.setdefault(sym.upper(), Decimal(str(entry["krw_per_unit"])))
 
         price_obj = offer.get("price") or {}
         currency = str(price_obj.get("currency") or "KRW").upper()
@@ -401,6 +464,49 @@ class UnifiedPurchaseFlowService:
         ship_fx = Decimal("1") if ship_cur == "KRW" else fx_map.get(ship_cur, fx_rate)
         base_shipping_krw = int(round(ship_dec * ship_fx))
 
+        # 스테이블코인 결제 레일 판별 (상품 통화가 USDC/USDT/EURC/JPYC 이거나, 명시적 스테이블코인 결제 선택 시)
+        pm_lower = payment_route.strip().lower().replace("-", "_")
+        route_token_hint = next(
+            (sym for sym in ("USDC", "USDT", "EURC", "JPYC") if pm_lower.startswith(sym.lower())),
+            None,
+        )
+        is_stablecoin_payment = (
+            currency in STABLECOIN_SYMBOLS
+            or pm_lower.startswith("stablecoin")
+            or route_token_hint is not None
+            or (stablecoin_symbol is not None and stablecoin_symbol.strip().upper() in STABLECOIN_SYMBOLS)
+        )
+        effective_sc_symbol: str | None = None
+        effective_sc_chain: str | None = None
+        if is_stablecoin_payment:
+            if stablecoin_symbol and stablecoin_symbol.strip().upper() in STABLECOIN_SYMBOLS:
+                effective_sc_symbol = stablecoin_symbol.strip().upper()
+            elif currency in STABLECOIN_SYMBOLS:
+                effective_sc_symbol = currency
+            elif route_token_hint:
+                effective_sc_symbol = route_token_hint
+            else:
+                effective_sc_symbol = "USDC"
+
+            if stablecoin_chain:
+                cand_chain = stablecoin_chain.strip().lower().replace("-", "_")
+                effective_sc_chain = (
+                    cand_chain
+                    if (cand_chain, effective_sc_symbol) in STABLECOIN_CONTRACTS
+                    else default_chain_for_token(effective_sc_symbol)
+                )
+            else:
+                matched_chain = next(
+                    (
+                        ch
+                        for ch in ("base_sepolia", "polygon", "ethereum", "base")
+                        if ch in pm_lower and (ch, effective_sc_symbol) in STABLECOIN_CONTRACTS
+                    ),
+                    None,
+                )
+                effective_sc_chain = matched_chain or default_chain_for_token(effective_sc_symbol)
+            payment_route = f"{effective_sc_symbol.lower()}_{effective_sc_chain}"
+
         remote_surcharge_krw = 0
         estimated_import_tax_krw = 0
         zone_label = "해외 직구 / 디지털"
@@ -413,6 +519,8 @@ class UnifiedPurchaseFlowService:
             )
             remote_surcharge_krw = kr_eta.remote_area_surcharge_krw
             zone_label = kr_eta.zone_label
+        elif str(offer.get("category") or "").lower() == "gift_card":
+            zone_label = "디지털 이메일 발송 (관부가세·배송비 없음)"
         else:
             usd_rate = fx_map.get("USD", Decimal("1400"))
             goods_usd = (Decimal(item_subtotal_krw) / usd_rate).quantize(Decimal("0.01"))
@@ -478,8 +586,56 @@ class UnifiedPurchaseFlowService:
             final_cash_krw = item_subtotal_krw + total_shipping_krw
             final_points = 0
 
-        # 가상 결제/디버깅 일관성을 위해 KRW 주문은 원 단위, 외화 주문은 minor unit으로 보관
-        if currency == "KRW":
+        stablecoin_debug: dict[str, Any] | None = None
+        if effective_sc_symbol is not None and effective_sc_chain is not None:
+            sc_meta = (self.rates.get("stablecoins") or {}).get(effective_sc_symbol) or {}
+            peg_cur = str(sc_meta.get("peg_currency") or "USD").upper()
+            sc_rate = fx_map.get(effective_sc_symbol, fx_map.get(peg_cur, Decimal("1400")))
+            fiat_peg_rate = fx_map.get(peg_cur, sc_rate)
+
+            if currency == effective_sc_symbol and ship_cur == effective_sc_symbol and final_cash_krw == (item_subtotal_krw + total_shipping_krw):
+                token_amount = unit_dec * Decimal(quantity) + ship_dec
+            else:
+                q_fmt = Decimal("1") if effective_sc_symbol == "JPYC" else Decimal("0.01")
+                token_amount = (Decimal(final_cash_krw) / sc_rate).quantize(q_fmt)
+
+            comparisons = compare_overseas_payment_paths(
+                foreign_amount=token_amount,
+                foreign_currency=peg_cur,
+                fiat_krw_per_unit=fiat_peg_rate,
+                stablecoin_symbol=effective_sc_symbol,
+                stablecoin_krw_per_unit=sc_rate,
+                held_stablecoin_balance=held_stablecoin_balance,
+                topup_fee_bps=topup_fee_bps,
+                network_name=effective_sc_chain,
+                network_gas_krw=network_gas_krw,
+                merchant_supports_stablecoin=True,
+            )
+            sc_path = next((p for p in comparisons if p.method == "stablecoin_direct"), None)
+            if sc_path is not None and sc_path.total_krw is not None:
+                final_cash_krw = sc_path.total_krw
+
+            currency = effective_sc_symbol
+            final_minor = to_minor_units(token_amount, effective_sc_symbol)
+            spec = STABLECOIN_CONTRACTS[(effective_sc_chain, effective_sc_symbol)]
+            expected_raw = order_minor_to_onchain_raw(final_minor, effective_sc_symbol, effective_sc_chain)
+            stablecoin_debug = {
+                "token_symbol": effective_sc_symbol,
+                "peg_currency": peg_cur,
+                "chain": effective_sc_chain,
+                "chain_id": spec.chain_id,
+                "contract_address": spec.contract_address,
+                "onchain_decimals": spec.decimals,
+                "required_confirmations": spec.default_min_confirmations,
+                "token_amount": str(token_amount),
+                "order_amount_minor": final_minor,
+                "expected_onchain_raw": str(expected_raw),
+                "held_stablecoin_balance": str(held_stablecoin_balance),
+                "topup_fee_bps": topup_fee_bps,
+                "network_gas_krw": network_gas_krw,
+                "comparison_paths": [p.model_dump(mode="json") for p in comparisons],
+            }
+        elif currency == "KRW":
             final_minor = final_cash_krw
         else:
             net_foreign = (Decimal(final_cash_krw) / fx_rate).quantize(Decimal("0.01"))
@@ -498,6 +654,15 @@ class UnifiedPurchaseFlowService:
             total_krw=final_cash_krw,
             now=ts,
         )
+
+        debug_breakdown: dict[str, Any] = {
+            "fx_rate_krw": str(fx_rate),
+            "quote_binding": binding.model_dump(mode="json"),
+            "eligible_path_count": len(pay_opt.eligible_paths),
+            "rejected_path_count": len(pay_opt.rejected_paths),
+        }
+        if stablecoin_debug is not None:
+            debug_breakdown["stablecoin"] = stablecoin_debug
 
         quote = FlowQuoteResult(
             quote_id=quote_id,
@@ -524,12 +689,7 @@ class UnifiedPurchaseFlowService:
             decision_prompt=pay_opt.decision_prompt,
             payment_optimization=pay_opt,
             verification_required=list(cand.verification_required),
-            debug_breakdown={
-                "fx_rate_krw": str(fx_rate),
-                "quote_binding": binding.model_dump(mode="json"),
-                "eligible_path_count": len(pay_opt.eligible_paths),
-                "rejected_path_count": len(pay_opt.rejected_paths),
-            },
+            debug_breakdown=debug_breakdown,
         )
         self._quotes[quote_id] = quote
         return quote
@@ -604,10 +764,11 @@ class UnifiedPurchaseFlowService:
         delivery_on_time: bool = True,
         actual_point_balance: int | None = None,
         pg_behavior: str = "approve",
+        stablecoin_chain: str | None = None,
         simulate_post_payment_order_failure: bool = False,
         now: datetime | None = None,
     ) -> FlowPaymentDebugResult:
-        """가상 PG 동작(정상/거절/지연/3DS/결제후주문실패)을 지정해 결제를 실행하고 디버그 트레이스를 반환한다."""
+        """가상 PG·온체인 동작(정상/거절/지연/3DS·지갑서명/컨펌대기/revert/소액입금)을 지정해 결제를 실행한다."""
         order = self.engine.get_order(buyer_id, order_id)
         total_krw = order.total_krw if live_total_krw is None else live_total_krw
         if live_amount_minor is not None:
@@ -619,7 +780,10 @@ class UnifiedPurchaseFlowService:
         points_used = order.points_used_krw if live_points_used_krw is None else live_points_used_krw
 
         prev_behavior = self.pg.next_behavior
+        prev_chain = getattr(self.pg, "next_chain", None)
         self.pg.next_behavior = pg_behavior
+        if stablecoin_chain is not None and hasattr(self.pg, "next_chain"):
+            self.pg.next_chain = stablecoin_chain
         try:
             outcome = self.engine.execute_approved_payment(
                 buyer_id=buyer_id,
@@ -642,6 +806,8 @@ class UnifiedPurchaseFlowService:
             )
         finally:
             self.pg.next_behavior = prev_behavior
+            if hasattr(self.pg, "next_chain"):
+                self.pg.next_chain = prev_chain
 
         return FlowPaymentDebugResult(
             outcome=outcome,
@@ -649,12 +815,36 @@ class UnifiedPurchaseFlowService:
             pg_debug_trace=self.pg.get_debug_trace(),
         )
 
+    def advance_chain_blocks(self, chain: str, blocks: int = 5) -> dict[str, Any]:
+        """가상 EVM 체인 블록을 전진시켜 스테이블코인 컨펌 대기를 해소한다."""
+        if not hasattr(self.pg, "advance_blocks"):
+            raise RuntimeError("현재 PG 어댑터는 가상 온체인 블록 전진을 지원하지 않습니다.")
+        new_height = self.pg.advance_blocks(chain, blocks=blocks)
+        return {
+            "chain": chain.strip().lower().replace("-", "_"),
+            "advanced_blocks": max(1, int(blocks)),
+            "latest_block_number": new_height,
+            "block_numbers": dict(getattr(self.pg, "block_numbers", {})),
+        }
+
+    def get_onchain_receipts(
+        self,
+        *,
+        order_id: str | None = None,
+        tx_hash: str | None = None,
+    ) -> list[dict[str, Any]]:
+        if not hasattr(self.pg, "get_onchain_records"):
+            return []
+        return self.pg.get_onchain_records(order_id=order_id, tx_hash=tx_hash)
+
     def reconcile_payment(
         self,
         *,
         buyer_id: str,
         order_id: str,
         attempt_id: str | None = None,
+        advance_blocks: int = 0,
+        chain: str | None = None,
     ) -> FlowPaymentDebugResult:
         detail = self.engine.get_order_detail(buyer_id, order_id)
         target_attempt = attempt_id
@@ -663,6 +853,18 @@ class UnifiedPurchaseFlowService:
             if not pending:
                 raise ValueError("대조할 RESULT_PENDING 결제 시도가 없습니다.")
             target_attempt = str(pending[-1]["attempt_id"])
+
+        if advance_blocks > 0 and hasattr(self.pg, "advance_blocks"):
+            target_chain = chain
+            if target_chain is None:
+                recs = self.get_onchain_receipts(order_id=order_id)
+                if recs:
+                    target_chain = str(recs[-1]["chain"])
+                elif detail.currency.upper() in STABLECOIN_SYMBOLS:
+                    target_chain = default_chain_for_token(detail.currency)
+            if target_chain:
+                self.pg.advance_blocks(target_chain, blocks=advance_blocks)
+
         outcome = self.engine.reconcile_pending_payment(
             buyer_id=buyer_id,
             attempt_id=target_attempt,
@@ -760,5 +962,7 @@ class UnifiedPurchaseFlowService:
         return {
             "order_detail": self.engine.get_order_detail(buyer_id, order_id).model_dump(mode="json"),
             "pg_debug_trace": self.pg.get_debug_trace(),
+            "onchain_receipts": self.get_onchain_receipts(order_id=order_id),
+            "chain_block_numbers": dict(getattr(self.pg, "block_numbers", {})),
             "settlement": generate_settlement_report(self.db).model_dump(mode="json"),
         }
