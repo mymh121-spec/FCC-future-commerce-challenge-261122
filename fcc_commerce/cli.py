@@ -28,6 +28,7 @@ from fcc_commerce.llm_bias_eval import render_multi_model_markdown, run_multi_mo
 from fcc_commerce.load_tester import run_inprocess_load_benchmark
 from fcc_commerce.nl_parser import parse_purchase_request
 from fcc_commerce.observability import render_prometheus_metrics
+from fcc_commerce.purchase_flow import UnifiedPurchaseFlowService
 from fcc_commerce.repository import CommerceDatabase
 from fcc_commerce.scenario_runner import run_all_compliance_scenarios
 from fcc_commerce.scheduler import DurableCommerceScheduler
@@ -48,6 +49,21 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("verify-all", help="설계 문서 1~5단계 12개 핵심 완료 기준 일괄 검증")
     sub.add_parser("audit-catalogs", help="reference_data 기준표 최신성 및 만료 규칙 감사")
     sub.add_parser("lifecycle-demo", help="1~5단계 풀 라이프사이클(승인·합배송·부분환불·정산) 데모 실행")
+    p_e2e = sub.add_parser(
+        "e2e-flow",
+        help="검색→견적/결제최적화→주문→승인→가상결제(장애/3DS/지연)→환불·정산 통합 디버그 실행",
+    )
+    p_e2e.add_argument("--query", default="생수 두 묶음을 2만 원 안에서 포인트 아끼고 사줘")
+    p_e2e.add_argument("--market", default="ALL")
+    p_e2e.add_argument("--postal-code", default="04320")
+    p_e2e.add_argument("--buyer-id", default="buyer-debug")
+    p_e2e.add_argument(
+        "--pg-behavior",
+        choices=("approve", "timeout_after_charge", "require_auth", "decline"),
+        default="approve",
+    )
+    p_e2e.add_argument("--price-drift-krw", type=int, default=0, help="승인 후 가격 상승 시뮬레이션(+원)")
+    p_e2e.add_argument("--refund-ratio", type=float, default=0.5, help="확정 후 환불 비율 (0~1, 0이면 환불 생략)")
     sub.add_parser("kms-rotate-demo", help="다중 버전 KMS 키 회전 및 DEK 재래핑·타 주문 차단 데모 실행")
     sub.add_parser("scheduler-demo", help="내구성 반복 구매·가격 알림·통관 리마인더 스케줄러 틱 데모 실행")
     sub.add_parser("bundle-demo", help="다품목 장바구니·무료배송·쿠폰·해외 면세 분할 전역 최적화 데모 실행")
@@ -114,6 +130,86 @@ def main(argv: list[str] | None = None) -> int:
         demo = run_full_lifecycle_demo()
         print(json.dumps(demo.model_dump(mode="json"), ensure_ascii=False, indent=2))
         return 0
+    if args.command == "e2e-flow":
+        with CommerceDatabase(":memory:") as db:
+            svc = UnifiedPurchaseFlowService(db)
+            search_res = svc.search_offers(args.query, market=args.market)
+            if not search_res.offers:
+                print(json.dumps({"error": "검색 후보가 없습니다."}, ensure_ascii=False, indent=2))
+                return 1
+            chosen = search_res.offers[0]
+            quote = svc.build_quote(
+                buyer_id=args.buyer_id,
+                offer=chosen.raw_offer,
+                quantity=search_res.parsed_request.requested_quantity,
+                postal_code=args.postal_code,
+                common_coupon_krw=1000,
+                extra_coupon_krw=2000,
+                approved_points=3000,
+                actual_points=3000,
+                budget_krw=search_res.parsed_request.budget_krw,
+                point_policy=search_res.parsed_request.point_policy,
+            )
+            order_detail = svc.create_order_from_quote(buyer_id=args.buyer_id, quote=quote)
+            apr = svc.issue_approval(buyer_id=args.buyer_id, order_id=order_detail.order_id)
+            pay_res = svc.execute_mock_payment(
+                buyer_id=args.buyer_id,
+                order_id=order_detail.order_id,
+                raw_token=apr.raw_token,
+                live_total_krw=quote.final_cash_krw + args.price_drift_krw,
+                pg_behavior=args.pg_behavior,
+            )
+            followup = None
+            if pay_res.outcome.status == "RESULT_PENDING":
+                followup = svc.reconcile_payment(
+                    buyer_id=args.buyer_id,
+                    order_id=order_detail.order_id,
+                ).outcome.model_dump(mode="json")
+            elif pay_res.outcome.status == "ADDITIONAL_AUTH_REQUIRED":
+                followup = svc.complete_additional_auth(
+                    buyer_id=args.buyer_id,
+                    order_id=order_detail.order_id,
+                    approve=True,
+                ).outcome.model_dump(mode="json")
+
+            refund_out = None
+            latest_detail = svc.engine.get_order_detail(args.buyer_id, order_detail.order_id)
+            if latest_detail.status == "CONFIRMED" and args.refund_ratio > 0:
+                rf_amt = max(1, int(round(latest_detail.remaining_refundable_minor * min(1.0, args.refund_ratio))))
+                rf = svc.refund_order(
+                    buyer_id=args.buyer_id,
+                    order_id=order_detail.order_id,
+                    amount_minor=rf_amt,
+                    reason=f"CLI 디버그 환불 ({args.refund_ratio:.0%})",
+                    idempotency_key="cli-e2e-refund-1",
+                )
+                refund_out = {
+                    "refund_id": rf.refund_id,
+                    "amount_minor": rf.amount_minor,
+                    "is_partial": rf.is_partial,
+                    "status": rf.status,
+                }
+
+            payload = {
+                "search": {
+                    "source_mode": search_res.source_mode,
+                    "selected_title": chosen.title,
+                    "selected_seller": chosen.seller,
+                    "candidate_count": len(search_res.offers),
+                },
+                "quote": {
+                    "quote_id": quote.quote_id,
+                    "zone_label": quote.zone_label,
+                    "final_cash_krw": quote.final_cash_krw,
+                    "final_points_used_krw": quote.final_points_used_krw,
+                },
+                "payment": pay_res.outcome.model_dump(mode="json"),
+                "followup": followup,
+                "refund": refund_out,
+                "debug_snapshot": svc.get_debug_snapshot(args.buyer_id, order_detail.order_id),
+            }
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return 0
     if args.command == "kms-rotate-demo":
         rot = run_kms_rotation_demo()
         print(json.dumps(rot.model_dump(mode="json"), ensure_ascii=False, indent=2))

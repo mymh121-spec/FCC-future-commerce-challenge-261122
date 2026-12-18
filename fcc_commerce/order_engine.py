@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import uuid4
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 
@@ -105,6 +105,34 @@ class RecurringCycleOutcome(BaseModel):
     tx_id: str | None = None
     prompt_korean: str | None = None
     message: str
+
+
+class OrderDetailSummary(BaseModel):
+    """디버깅·UI·API 공용 주문 전체 라이프사이클 스냅샷."""
+
+    order_id: str
+    buyer_id: str
+    quote_id: str
+    product_key: str
+    title: str
+    seller: str
+    quantity: int
+    currency: str
+    amount_minor: int
+    total_krw: int
+    points_used_krw: int
+    payment_route: str
+    status: str
+    refunded_amount_minor: int = 0
+    remaining_refundable_minor: int = 0
+    refunded_krw: int = 0
+    remaining_refundable_krw: int = 0
+    available_actions: list[str] = Field(default_factory=list)
+    approvals: list[dict[str, Any]] = Field(default_factory=list)
+    payment_attempts: list[dict[str, Any]] = Field(default_factory=list)
+    refunds: list[dict[str, Any]] = Field(default_factory=list)
+    affiliate_ledger: dict[str, Any] | None = None
+    audit_logs: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class OrderWorkflowEngine:
@@ -211,8 +239,19 @@ class OrderWorkflowEngine:
             order = session.get(OrderRecord, order_id)
             if order is None or order.buyer_id != buyer_id:
                 raise PermissionError("승인할 주문을 찾을 수 없거나 접근 권한이 없습니다.")
-            if order.status not in ("PENDING_APPROVAL", "REAPPROVAL_REQUIRED"):
+            if order.status not in ("PENDING_APPROVAL", "REAPPROVAL_REQUIRED", "PAYMENT_FAILED"):
                 raise ValueError(f"현재 주문 상태({order.status})에서는 새 승인을 발급할 수 없습니다.")
+
+            # 기존에 남아 있는 ACTIVE 승인은 새 버전 발급 시 자동 철회(단일 활성 승인 불변 조건 유지)
+            session.execute(
+                update(ApprovalRecord)
+                .where(
+                    ApprovalRecord.order_id == order_id,
+                    ApprovalRecord.buyer_id == buyer_id,
+                    ApprovalRecord.status == "ACTIVE",
+                )
+                .values(status="REVOKED", revoked_at=ts)
+            )
 
             prev_count = session.scalars(select(ApprovalRecord).where(ApprovalRecord.order_id == order_id)).all()
             next_version = len(prev_count) + 1
@@ -762,6 +801,136 @@ class OrderWorkflowEngine:
             session.refresh(shipment)
             return shipment
 
+    def cancel_order(
+        self,
+        *,
+        buyer_id: str,
+        order_id: str,
+        reason: str = "사용자 요청 취소",
+        now: datetime | None = None,
+    ) -> OrderRecord:
+        """결제 확정 전 주문을 취소하고 남아 있는 활성 승인을 모두 철회한다."""
+        ts = _ensure_aware(now or _utc_now())
+        cancellable = {
+            "PENDING_APPROVAL",
+            "APPROVED_READY",
+            "REAPPROVAL_REQUIRED",
+            "PAYMENT_FAILED",
+            "ADDITIONAL_AUTH_REQUIRED",
+        }
+        with self.db.session() as session:
+            order = session.get(OrderRecord, order_id)
+            if order is None or order.buyer_id != buyer_id:
+                raise PermissionError("취소할 주문을 찾을 수 없거나 권한이 없습니다.")
+            if order.status == "CANCELLED":
+                return order
+            if order.status not in cancellable:
+                raise ValueError(
+                    f"현재 상태({order.status})의 주문은 결제 전 취소가 불가합니다. "
+                    "확정된 주문은 환불(request_refund)을 이용하세요."
+                )
+
+            revoked_res = session.execute(
+                update(ApprovalRecord)
+                .where(
+                    ApprovalRecord.order_id == order_id,
+                    ApprovalRecord.buyer_id == buyer_id,
+                    ApprovalRecord.status == "ACTIVE",
+                )
+                .values(status="REVOKED", revoked_at=ts)
+            )
+            prev_status = order.status
+            order.status = "CANCELLED"
+            self._audit(
+                session,
+                buyer_id=buyer_id,
+                order_id=order_id,
+                action="ORDER_CANCELLED",
+                summary=f"결제 전 주문 취소 ({prev_status} → CANCELLED, 사유: {reason})",
+                details={"reason": reason, "revoked_approvals": revoked_res.rowcount},
+            )
+            session.commit()
+            session.refresh(order)
+            return order
+
+    def complete_additional_auth(
+        self,
+        *,
+        buyer_id: str,
+        order_id: str,
+        attempt_id: str,
+        pg: PaymentGateway,
+        approve: bool = True,
+    ) -> PaymentExecutionOutcome:
+        """ADDITIONAL_AUTH_REQUIRED(3DS/OTP) 대기 거래를 완료(승인 또는 실패) 처리한다."""
+        with self.db.session() as session:
+            order = session.get(OrderRecord, order_id)
+            if order is None or order.buyer_id != buyer_id:
+                raise PermissionError("주문을 찾을 수 없거나 권한이 없습니다.")
+            if order.status != "ADDITIONAL_AUTH_REQUIRED":
+                raise ValueError(f"추가 인증 대기 상태가 아닙니다 (현재 상태: {order.status}).")
+            attempt = session.get(PaymentAttemptRecord, attempt_id)
+            if attempt is None or attempt.order_id != order_id or attempt.buyer_id != buyer_id:
+                raise PermissionError("해당 주문의 결제 시도를 찾을 수 없습니다.")
+            if not attempt.tx_id:
+                raise ValueError("추가 인증 대상 거래 ID가 없습니다.")
+            auth_tx_id = attempt.tx_id
+            idem_key = attempt.idempotency_key
+
+        if hasattr(pg, "complete_auth"):
+            reply = pg.complete_auth(tx_id=auth_tx_id, approve=approve)
+        else:
+            reply = pg.query_transaction(idempotency_key=idem_key, tx_id=auth_tx_id)
+
+        with self.db.session() as session:
+            db_order = session.get(OrderRecord, order_id)
+            db_attempt = session.get(PaymentAttemptRecord, attempt_id)
+            assert db_order is not None and db_attempt is not None
+
+            if reply.outcome == PgOutcome.APPROVED:
+                db_attempt.tx_id = reply.tx_id
+                db_attempt.status = "CONFIRMED"
+                db_order.status = "CONFIRMED"
+                self._record_affiliate_settlement(session, db_order)
+                self._audit(
+                    session,
+                    buyer_id=buyer_id,
+                    order_id=order_id,
+                    action="ADDITIONAL_AUTH_COMPLETED",
+                    summary=f"추가 본인 인증(3DS/OTP) 승인 및 주문 확정 ({reply.tx_id})",
+                    details={"attempt_id": attempt_id, "tx_id": reply.tx_id},
+                )
+                session.commit()
+                return PaymentExecutionOutcome(
+                    order_id=order_id,
+                    attempt_id=attempt_id,
+                    idempotency_key=idem_key,
+                    status="CONFIRMED",
+                    tx_id=reply.tx_id,
+                    message="추가 본인 인증이 완료되어 주문이 확정되었습니다.",
+                )
+
+            db_attempt.status = "FAILED"
+            db_attempt.error_message = reply.message
+            db_order.status = "PAYMENT_FAILED"
+            self._audit(
+                session,
+                buyer_id=buyer_id,
+                order_id=order_id,
+                action="ADDITIONAL_AUTH_DECLINED",
+                summary=f"추가 본인 인증 거절/취소 ({reply.message})",
+                details={"attempt_id": attempt_id},
+            )
+            session.commit()
+            return PaymentExecutionOutcome(
+                order_id=order_id,
+                attempt_id=attempt_id,
+                idempotency_key=idem_key,
+                status="PAYMENT_FAILED",
+                tx_id=reply.tx_id,
+                message=f"추가 인증 실패: {reply.message}",
+            )
+
     def request_refund(
         self,
         *,
@@ -771,9 +940,20 @@ class OrderWorkflowEngine:
         reason: str,
         pg: PaymentGateway,
         shipment_item_id: int | None = None,
+        idempotency_key: str | None = None,
     ) -> RefundRecord:
         """전체 또는 합배송 내 단일 품목 부분 환불을 원거래 및 제휴 정산 원장에 연결한다."""
+        deterministic_ref_id = (
+            f"ref_{hashlib.sha256(f'{order_id}:{idempotency_key}'.encode()).hexdigest()[:12]}"
+            if idempotency_key
+            else f"ref_{uuid4().hex[:12]}"
+        )
         with self.db.session() as session:
+            if idempotency_key:
+                existing_ref = session.get(RefundRecord, deterministic_ref_id)
+                if existing_ref is not None and existing_ref.buyer_id == buyer_id:
+                    return existing_ref
+
             order = session.get(OrderRecord, order_id)
             if order is None or order.buyer_id != buyer_id:
                 raise PermissionError("환불할 주문을 찾을 수 없거나 권한이 없습니다.")
@@ -788,17 +968,26 @@ class OrderWorkflowEngine:
             if attempt is None or not attempt.tx_id:
                 raise ValueError("원거래 승인 기록을 찾을 수 없습니다.")
 
+            # 완료(COMPLETED)된 환불만 합산한다 (실패한 환불 시도는 잔여 환불 한도를 차감하지 않음).
             already_refunded = sum(
                 r.amount_minor
-                for r in session.scalars(select(RefundRecord).where(RefundRecord.order_id == order_id)).all()
+                for r in session.scalars(
+                    select(RefundRecord).where(
+                        RefundRecord.order_id == order_id,
+                        RefundRecord.status == "COMPLETED",
+                    )
+                ).all()
             )
-            if amount_minor <= 0 or already_refunded + amount_minor > order.amount_minor:
-                raise ValueError("환불 요청 금액이 잔여 결제액을 초과합니다.")
+            remaining = order.amount_minor - already_refunded
+            if amount_minor <= 0 or amount_minor > remaining:
+                raise ValueError(
+                    f"환불 요청 금액({amount_minor})이 잔여 결제액({remaining} {order.currency})을 초과합니다."
+                )
 
             pg_rf = pg.refund(tx_id=attempt.tx_id, amount_minor=amount_minor, currency=order.currency, reason=reason)
             is_partial = (already_refunded + amount_minor) < order.amount_minor
             refund = RefundRecord(
-                refund_id=f"ref_{uuid4().hex[:12]}",
+                refund_id=deterministic_ref_id,
                 order_id=order_id,
                 buyer_id=buyer_id,
                 tx_id=attempt.tx_id,
@@ -832,13 +1021,175 @@ class OrderWorkflowEngine:
                 session,
                 buyer_id=buyer_id,
                 order_id=order_id,
-                action="REFUND_PROCESSED",
-                summary=f"{'부분' if is_partial else '전체'} 환불 완료 ({amount_minor} {order.currency})",
-                details={"refund_id": refund.refund_id, "reason": reason, "is_partial": is_partial},
+                action="REFUND_PROCESSED" if pg_rf.succeeded else "REFUND_FAILED",
+                summary=(
+                    f"{'부분' if is_partial else '전체'} 환불 완료 ({amount_minor} {order.currency})"
+                    if pg_rf.succeeded
+                    else f"환불 실패 ({amount_minor} {order.currency}): {pg_rf.message}"
+                ),
+                details={
+                    "refund_id": refund.refund_id,
+                    "reason": reason,
+                    "is_partial": is_partial,
+                    "succeeded": pg_rf.succeeded,
+                },
             )
             session.commit()
             session.refresh(refund)
             return refund
+
+    def list_orders(
+        self,
+        buyer_id: str,
+        *,
+        status: str | None = None,
+        limit: int = 50,
+    ) -> list[OrderDetailSummary]:
+        """구매자 소유 주문 목록을 잔여 환불액 및 가능한 다음 액션과 함께 조회한다."""
+        with self.db.session() as session:
+            stmt = select(OrderRecord).where(OrderRecord.buyer_id == buyer_id)
+            if status:
+                stmt = stmt.where(OrderRecord.status == status)
+            orders = list(session.scalars(stmt.order_by(OrderRecord.created_at.desc()).limit(limit)).all())
+        return [self.get_order_detail(buyer_id, o.order_id) for o in orders]
+
+    def get_order_detail(self, buyer_id: str, order_id: str) -> OrderDetailSummary:
+        """주문 1건의 승인·결제시도·환불·잔여환불액·정산원장·감사로그를 통합 조회한다."""
+        with self.db.session() as session:
+            order = session.get(OrderRecord, order_id)
+            if order is None or order.buyer_id != buyer_id:
+                raise PermissionError("해당 주문을 찾을 수 없거나 접근 권한이 없습니다.")
+
+            approvals = list(
+                session.scalars(
+                    select(ApprovalRecord)
+                    .where(ApprovalRecord.order_id == order_id)
+                    .order_by(ApprovalRecord.approval_version.asc())
+                ).all()
+            )
+            attempts = list(
+                session.scalars(
+                    select(PaymentAttemptRecord)
+                    .where(PaymentAttemptRecord.order_id == order_id)
+                    .order_by(PaymentAttemptRecord.created_at.asc())
+                ).all()
+            )
+            refunds = list(
+                session.scalars(
+                    select(RefundRecord)
+                    .where(RefundRecord.order_id == order_id)
+                    .order_by(RefundRecord.requested_at.asc())
+                ).all()
+            )
+            ledger = session.scalar(
+                select(AffiliateLedgerRecord).where(AffiliateLedgerRecord.order_id == order_id)
+            )
+            logs = list(
+                session.scalars(
+                    select(AuditLogRecord)
+                    .where(AuditLogRecord.buyer_id == buyer_id, AuditLogRecord.order_id == order_id)
+                    .order_by(AuditLogRecord.id.asc())
+                ).all()
+            )
+
+            refunded_minor = sum(r.amount_minor for r in refunds if r.status == "COMPLETED")
+            remaining_minor = max(0, order.amount_minor - refunded_minor)
+            ratio = refunded_minor / max(1, order.amount_minor)
+            refunded_krw = int(round(order.total_krw * ratio))
+            remaining_krw = max(0, order.total_krw - refunded_krw)
+
+            actions: list[str] = []
+            if order.status in ("PENDING_APPROVAL", "REAPPROVAL_REQUIRED", "PAYMENT_FAILED"):
+                actions.extend(["issue_approval", "cancel"])
+            elif order.status == "APPROVED_READY":
+                actions.extend(["execute_payment", "revoke_approval", "cancel"])
+            elif order.status == "RESULT_PENDING":
+                actions.extend(["reconcile", "webhook"])
+            elif order.status == "ADDITIONAL_AUTH_REQUIRED":
+                actions.extend(["complete_auth", "cancel"])
+            elif order.status in ("CONFIRMED", "PARTIALLY_REFUNDED") and remaining_minor > 0:
+                actions.append("refund")
+
+            return OrderDetailSummary(
+                order_id=order.order_id,
+                buyer_id=order.buyer_id,
+                quote_id=order.quote_id,
+                product_key=order.product_key,
+                title=order.title,
+                seller=order.seller,
+                quantity=order.quantity,
+                currency=order.currency,
+                amount_minor=order.amount_minor,
+                total_krw=order.total_krw,
+                points_used_krw=order.points_used_krw,
+                payment_route=order.payment_route,
+                status=order.status,
+                refunded_amount_minor=refunded_minor,
+                remaining_refundable_minor=remaining_minor,
+                refunded_krw=refunded_krw,
+                remaining_refundable_krw=remaining_krw,
+                available_actions=actions,
+                approvals=[
+                    {
+                        "approval_id": a.approval_id,
+                        "version": a.approval_version,
+                        "status": a.status,
+                        "max_krw_limit": a.max_krw_limit,
+                        "max_points_limit": a.max_points_limit,
+                        "used_count": a.used_count,
+                        "expires_at": a.expires_at.isoformat(),
+                    }
+                    for a in approvals
+                ],
+                payment_attempts=[
+                    {
+                        "attempt_id": p.attempt_id,
+                        "idempotency_key": p.idempotency_key,
+                        "provider": p.provider,
+                        "amount_minor": p.amount_minor,
+                        "currency": p.currency,
+                        "tx_id": p.tx_id,
+                        "status": p.status,
+                        "error_message": p.error_message,
+                    }
+                    for p in attempts
+                ],
+                refunds=[
+                    {
+                        "refund_id": r.refund_id,
+                        "tx_id": r.tx_id,
+                        "amount_minor": r.amount_minor,
+                        "currency": r.currency,
+                        "reason": r.reason,
+                        "is_partial": r.is_partial,
+                        "status": r.status,
+                        "completed_at": r.completed_at.isoformat() if r.completed_at else None,
+                    }
+                    for r in refunds
+                ],
+                affiliate_ledger=(
+                    {
+                        "ledger_id": ledger.ledger_id,
+                        "gross_krw": ledger.gross_krw,
+                        "refunded_krw": ledger.refunded_krw,
+                        "commission_bps": ledger.commission_bps,
+                        "net_commission_krw": ledger.net_commission_krw,
+                        "status": ledger.status,
+                    }
+                    if ledger is not None
+                    else None
+                ),
+                audit_logs=[
+                    {
+                        "id": log.id,
+                        "action": log.action,
+                        "summary": log.summary,
+                        "details": json.loads(log.details_json or "{}"),
+                        "created_at": log.created_at.isoformat(),
+                    }
+                    for log in logs
+                ],
+            )
 
     # ---- Phase 5: 반복 구매 (승인 버전 조건부 갱신 & 일회성 보류) ----
 

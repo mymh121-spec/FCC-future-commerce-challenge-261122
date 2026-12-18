@@ -19,16 +19,23 @@ class FccApiClient:
         *,
         timeout: float = 10.0,
         transport: httpx.BaseTransport | None = None,
+        client: httpx.Client | None = None,
     ):
         self.base_url = base_url.rstrip("/")
-        self._client = httpx.Client(
-            base_url=self.base_url,
-            timeout=httpx.Timeout(timeout),
-            transport=transport,
+        self._owns_client = client is None
+        self._client = (
+            client
+            if client is not None
+            else httpx.Client(
+                base_url=self.base_url,
+                timeout=httpx.Timeout(timeout),
+                transport=transport,
+            )
         )
 
     def close(self) -> None:
-        self._client.close()
+        if self._owns_client:
+            self._client.close()
 
     def __enter__(self) -> FccApiClient:
         return self
@@ -186,5 +193,199 @@ class FccApiClient:
 
     def logout(self, *, headers: dict[str, str] | None = None) -> dict[str, Any]:
         resp = self._client.post("/api/v1/auth/logout", headers=headers)
+        resp.raise_for_status()
+        return resp.json()
+
+    # ---- 통합 E2E 구매 플로우 & 가상 결제 디버깅 SDK ----
+
+    def flow_search(
+        self,
+        query: str,
+        *,
+        market: str = "ALL",
+        limit: int = 10,
+        use_live_search: bool = False,
+    ) -> dict[str, Any]:
+        resp = self._client.post(
+            "/api/v1/flow/search",
+            json={"query": query, "market": market, "limit": limit, "use_live_search": use_live_search},
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    def flow_quote(self, payload: dict[str, Any]) -> dict[str, Any]:
+        resp = self._client.post("/api/v1/flow/quote", json=payload)
+        resp.raise_for_status()
+        return resp.json()
+
+    def create_order(
+        self,
+        payload: dict[str, Any],
+        *,
+        headers: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        resp = self._client.post("/api/v1/orders", json=payload, headers=headers)
+        resp.raise_for_status()
+        return resp.json()
+
+    def list_orders(
+        self,
+        buyer_id: str,
+        *,
+        status: str | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"buyer_id": buyer_id}
+        if status:
+            params["status"] = status
+        resp = self._client.get("/api/v1/orders", params=params, headers=headers)
+        resp.raise_for_status()
+        return resp.json()
+
+    def get_order_detail(
+        self,
+        order_id: str,
+        *,
+        buyer_id: str,
+        headers: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        resp = self._client.get(
+            f"/api/v1/orders/{order_id}/detail",
+            params={"buyer_id": buyer_id},
+            headers=headers,
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    def issue_approval(
+        self,
+        order_id: str,
+        *,
+        buyer_id: str,
+        max_krw_limit: int,
+        max_points_limit: int = 0,
+        ttl_seconds: int = 300,
+        headers: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        resp = self._client.post(
+            f"/api/v1/orders/{order_id}/approvals",
+            json={
+                "buyer_id": buyer_id,
+                "max_krw_limit": max_krw_limit,
+                "max_points_limit": max_points_limit,
+                "ttl_seconds": ttl_seconds,
+            },
+            headers=headers,
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    def execute_payment(
+        self,
+        order_id: str,
+        *,
+        buyer_id: str,
+        raw_token: str,
+        live_quote: dict[str, Any],
+        pg_behavior: str = "approve",
+        simulate_post_payment_order_failure: bool = False,
+        headers: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        resp = self._client.post(
+            f"/api/v1/orders/{order_id}/execute",
+            json={
+                "buyer_id": buyer_id,
+                "raw_token": raw_token,
+                "live_quote": live_quote,
+                "pg_behavior": pg_behavior,
+                "simulate_post_payment_order_failure": simulate_post_payment_order_failure,
+            },
+            headers=headers,
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    def reconcile_payment(
+        self,
+        order_id: str,
+        *,
+        buyer_id: str,
+        attempt_id: str | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        resp = self._client.post(
+            f"/api/v1/orders/{order_id}/reconcile",
+            json={"buyer_id": buyer_id, "attempt_id": attempt_id},
+            headers=headers,
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    def complete_additional_auth(
+        self,
+        order_id: str,
+        *,
+        buyer_id: str,
+        attempt_id: str | None = None,
+        approve: bool = True,
+        headers: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        resp = self._client.post(
+            f"/api/v1/orders/{order_id}/complete-auth",
+            json={"buyer_id": buyer_id, "attempt_id": attempt_id, "approve": approve},
+            headers=headers,
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    def cancel_order(
+        self,
+        order_id: str,
+        *,
+        buyer_id: str,
+        reason: str = "사용자 요청 취소",
+        headers: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        resp = self._client.post(
+            f"/api/v1/orders/{order_id}/cancel",
+            json={"buyer_id": buyer_id, "reason": reason},
+            headers=headers,
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    def refund_order(
+        self,
+        order_id: str,
+        *,
+        buyer_id: str,
+        amount_minor: int | None = None,
+        reason: str = "구매자 요청 환불",
+        idempotency_key: str | None = None,
+        pg_refund_behavior: str = "succeed",
+        headers: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        resp = self._client.post(
+            f"/api/v1/orders/{order_id}/refund",
+            json={
+                "buyer_id": buyer_id,
+                "amount_minor": amount_minor,
+                "reason": reason,
+                "idempotency_key": idempotency_key,
+                "pg_refund_behavior": pg_refund_behavior,
+            },
+            headers=headers,
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    def pg_debug_trace(self, *, order_id: str | None = None) -> dict[str, Any]:
+        params = {"order_id": order_id} if order_id else {}
+        resp = self._client.get("/api/v1/debug/pg-trace", params=params)
+        resp.raise_for_status()
+        return resp.json()
+
+    def settlement_summary(self) -> dict[str, Any]:
+        resp = self._client.get("/api/v1/settlement/summary")
         resp.raise_for_status()
         return resp.json()

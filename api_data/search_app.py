@@ -70,6 +70,7 @@ from fcc_commerce.pg_adapters import MockPaymentGateway  # noqa: E402
 from fcc_commerce.pii_guard import analyze_pii_entities  # noqa: E402
 from fcc_commerce.price_watcher import PriceWatchEngine  # noqa: E402
 from fcc_commerce.product_matcher import MatchableItem, cluster_cross_market_items  # noqa: E402
+from fcc_commerce.purchase_flow import UnifiedPurchaseFlowService  # noqa: E402
 from fcc_commerce.repository import CommerceDatabase  # noqa: E402
 from fcc_commerce.scenario_runner import run_all_compliance_scenarios  # noqa: E402
 from fcc_commerce.semantic_search import HybridSearchIndex, SearchableCatalogItem  # noqa: E402
@@ -510,14 +511,24 @@ def show_results(result, owner, ratings, keyword="", priority=None):
                         payment_route=pay_route,
                     )
                     st.session_state["active_order_approval"] = bundle.model_dump()
+                    st.session_state.setdefault("e2e_tokens", {})[bundle.order_id] = {
+                        "approval_id": bundle.approval_id,
+                        "raw_token": bundle.raw_token,
+                    }
                     st.success(
                         f"주문 `{bundle.order_id}` 및 일회성 승인 `{bundle.approval_id}` 발급 완료! "
                         f"총액 **{bundle.total_krw:,}원** "
                         f"(기본 {bundle.base_krw:,}원 + 도서산간 {bundle.remote_surcharge_krw:,}원). "
-                        "'승인 · 멱등성 · 반복 구매 샌드박스' 탭에서 실제 결제를 실행하세요."
+                        "'통합 E2E 구매 · 가상 결제 디버거' 또는 '승인 · 멱등성' 탭에서 가상 결제·환불을 실행하세요."
                     )
                 except ValueError as exc:
                     st.error(str(exc))
+            if st.button(
+                "이 후보를 '통합 E2E 구매 · 가상 결제 디버거'로 보내기",
+                key=f"btn_send_e2e_{result['market']}",
+            ):
+                st.session_state["e2e_injected_offer"] = orderable[pick_idx]
+                st.info("상단 첫 번째 탭('통합 E2E 구매 · 가상 결제 디버거')으로 후보가 전달되었습니다.")
     feedback_form(owner, items + pending, ratings, result["market"])
     links = result.get("browser_search", {})
     if "ebay" in links:
@@ -852,26 +863,49 @@ def render_approval_sandbox_tab(owner: str | None = None):
             "이곳에서 실제 결제·환불을 실행할 수 있습니다."
         )
 
-    ctx = hydrate_buyer_context(buyer_id, live_engine.db)
-    if ctx.recent_orders:
-        st.dataframe(pd.DataFrame(ctx.recent_orders), use_container_width=True, hide_index=True)
-        refundable = [o for o in ctx.recent_orders if o["status"] in ("CONFIRMED", "PARTIALLY_REFUNDED")]
+    order_details = live_engine.list_orders(buyer_id, limit=20)
+    if order_details:
+        st.dataframe(
+            pd.DataFrame(
+                [
+                    {
+                        "주문 ID": d.order_id,
+                        "상품명": d.title[:36],
+                        "판매처": d.seller,
+                        "총액(원)": d.total_krw,
+                        "기환불(원)": d.refunded_krw,
+                        "잔여환불가능(원)": d.remaining_refundable_krw,
+                        "상태": d.status,
+                    }
+                    for d in order_details
+                ]
+            ),
+            use_container_width=True,
+            hide_index=True,
+        )
+        refundable = [
+            d for d in order_details if d.status in ("CONFIRMED", "PARTIALLY_REFUNDED") and d.remaining_refundable_minor > 0
+        ]
         if refundable:
-            with st.expander("확정 주문 부분 / 전체 환불 처리"):
+            with st.expander("확정 주문 부분 / 전체 환불 처리 (잔여 가능액 기준)"):
                 rf_c1, rf_c2, rf_c3 = st.columns([2, 1, 2])
                 with rf_c1:
                     rf_order = st.selectbox(
                         "환불 대상 주문",
                         refundable,
-                        format_func=lambda o: f"{o['order_id']} | {o['title'][:30]} ({o['total_krw']:,}원)",
+                        format_func=lambda d: (
+                            f"{d.order_id} | {d.title[:28]} "
+                            f"(잔여 {d.remaining_refundable_minor:,} {d.currency})"
+                        ),
                     )
                 with rf_c2:
+                    max_rem = max(1, int(rf_order.remaining_refundable_minor))
                     rf_amt = st.number_input(
-                        "환불 금액(원)",
-                        min_value=100,
-                        max_value=max(100, int(rf_order["total_krw"])),
-                        value=max(100, int(rf_order["total_krw"]) // 2),
-                        step=500,
+                        f"환불 금액 ({rf_order.currency} minor)",
+                        min_value=1,
+                        max_value=max_rem,
+                        value=max(1, max_rem // 2),
+                        step=100 if rf_order.currency == "KRW" else 10,
                     )
                 with rf_c3:
                     rf_reason = st.text_input("환불 사유", value="단순 변심 부분 환불")
@@ -879,12 +913,12 @@ def render_approval_sandbox_tab(owner: str | None = None):
                     try:
                         rec = live_engine.request_refund(
                             buyer_id=buyer_id,
-                            order_id=rf_order["order_id"],
+                            order_id=rf_order.order_id,
                             amount_minor=int(rf_amt),
                             reason=rf_reason,
                             pg=live_pg,
                         )
-                        st.success(f"환불 완료: {rec.refund_id} ({rec.amount_minor:,}원, partial={rec.is_partial})")
+                        st.success(f"환불 완료: {rec.refund_id} ({rec.amount_minor:,} {rec.currency}, partial={rec.is_partial})")
                     except (ValueError, PermissionError) as exc:
                         st.error(f"환불 실패: {exc}")
 
@@ -1226,6 +1260,341 @@ def _local_mock_pg() -> MockPaymentGateway:
     return MockPaymentGateway()
 
 
+@st.cache_resource
+def _unified_flow_service() -> UnifiedPurchaseFlowService:
+    engine = _persistent_order_engine()
+    return UnifiedPurchaseFlowService(engine.db, pg=_local_mock_pg())
+
+
+def render_unified_e2e_flow_tab(owner: str | None = None):
+    """검색 → 견적/결제최적화 → 주문 → 승인 → 가상결제·장애디버깅 → 환불·감사로그 단일 흐름 UI."""
+    st.subheader("통합 E2E 구매 플로우 · 가상 결제 디버거")
+    st.caption(
+        "외부 실제 결제 없이 모의 상점(또는 라이브 검색 전달 후보)으로 "
+        "검색 → 견적/결제최적화 → 주문 → 승인 → 가상 결제(지연/3DS/거절/가격변동) → 환불·정산까지 한 화면에서 디버깅합니다."
+    )
+    buyer_id = owner or "local-owner"
+    flow = _unified_flow_service()
+    tokens_map: dict[str, dict[str, str]] = st.session_state.setdefault("e2e_tokens", {})
+
+    # ---- Step 1: 검색 ----
+    st.markdown("### 1단계. 검색 (모의 상점 / 라이브 전달 후보)")
+    injected = st.session_state.get("e2e_injected_offer")
+    if injected:
+        st.info(
+            f"검색 탭에서 전달된 후보: **{injected.get('seller')} | {injected.get('title')}** "
+            "(아래에서 바로 견적을 생성하거나 지울 수 있습니다.)"
+        )
+        if st.button("전달 후보 비우기", key="e2e_clear_injected"):
+            st.session_state.pop("e2e_injected_offer", None)
+            st.rerun()
+
+    s_c1, s_c2, s_c3 = st.columns([3, 1, 1])
+    with s_c1:
+        query_text = st.text_input(
+            "자연어 검색어",
+            value="생수 두 묶음을 2만 원 안에서 포인트 아끼고 사줘",
+            key="e2e_query_text",
+        )
+    with s_c2:
+        search_mkt = st.selectbox("시장", ["ALL", "KR", "US", "JP", "STABLECOIN"], key="e2e_search_mkt")
+    with s_c3:
+        st.write("")
+        run_search = st.button("모의 상점 검색", type="primary", key="e2e_run_search")
+
+    if run_search or "e2e_search_result" not in st.session_state:
+        extra = [injected] if injected else None
+        st.session_state["e2e_search_result"] = flow.search_offers(
+            query_text,
+            market=search_mkt,
+            extra_offers=extra,
+        )
+
+    s_res = st.session_state["e2e_search_result"]
+    st.caption(" / ".join(s_res.debug_notes))
+    if not s_res.offers:
+        st.warning("검색 결과가 없습니다.")
+        return
+
+    offer_idx = st.selectbox(
+        "견적을 생성할 상품 후보 선택",
+        range(len(s_res.offers)),
+        format_func=lambda i: (
+            f"[{s_res.offers[i].market}] {s_res.offers[i].seller} | "
+            f"{s_res.offers[i].title} ({s_res.offers[i].item_amount} {s_res.offers[i].currency} / "
+            f"약 {s_res.offers[i].known_subtotal_krw or 0:,}원)"
+        ),
+        key="e2e_pick_offer",
+    )
+    selected_offer = s_res.offers[offer_idx]
+
+    # ---- Step 2: 견적 & 결제 경로 최적화 ----
+    st.divider()
+    st.markdown("### 2단계. 배송지 · 관부가세 · 쿠폰/포인트 결제 최적화 견적")
+    q1, q2, q3, q4 = st.columns(4)
+    with q1:
+        qty = st.number_input("수량", min_value=1, max_value=10, value=s_res.parsed_request.requested_quantity, key="e2e_qty")
+        postal = st.text_input("수령지 우편번호", value="04320", max_chars=5, key="e2e_zip", help="서울 04320 / 제주 63000(+3,000원)")
+    with q2:
+        common_c = st.number_input("공통 쿠폰(원)", min_value=0, value=1000, step=500, key="e2e_common_c")
+        extra_c = st.number_input("추가 쿠폰(포인트 배타, 원)", min_value=0, value=2000, step=500, key="e2e_extra_c")
+        extra_exp = st.checkbox("추가 쿠폰 만료 시뮬", value=False, key="e2e_extra_exp")
+    with q3:
+        approved_pts = st.number_input("승인 포인트 한도(P)", min_value=0, value=3000, step=500, key="e2e_app_pts")
+        actual_pts = st.number_input("실제 보유 포인트(P)", min_value=0, value=3000, step=500, key="e2e_act_pts")
+        budget_default = s_res.parsed_request.budget_krw or 0
+        budget_krw = st.number_input("예산 상한(원, 0=무제한)", min_value=0, value=int(budget_default), step=1000, key="e2e_budget")
+    with q4:
+        pol_map = {"보존(preserve)": PointPolicy.PRESERVE, "현금최소화(minimize_cash)": PointPolicy.MINIMIZE_CASH, "미지정": PointPolicy.UNSPECIFIED}
+        pol_label = st.selectbox("포인트 정책", list(pol_map), key="e2e_policy")
+        pay_route = st.selectbox("결제 수단", ["card", "bank_transfer", "usdc_base_sepolia"], key="e2e_pay_route")
+
+    try:
+        quote = flow.build_quote(
+            buyer_id=buyer_id,
+            offer=selected_offer.raw_offer,
+            quantity=int(qty),
+            postal_code=postal,
+            common_coupon_krw=int(common_c),
+            extra_coupon_krw=int(extra_c),
+            extra_coupon_expired=extra_exp,
+            approved_points=int(approved_pts),
+            actual_points=int(actual_pts),
+            budget_krw=int(budget_krw) if budget_krw > 0 else None,
+            point_policy=pol_map[pol_label],
+            payment_route=pay_route,
+        )
+        qm1, qm2, qm3, qm4 = st.columns(4)
+        qm1.metric("상품+배송 기본(원)", f"{quote.item_subtotal_krw + quote.base_shipping_krw:,}원")
+        qm2.metric("도서산간 / 관부가세", f"+{quote.remote_surcharge_krw:,}원 / {quote.estimated_import_tax_krw:,}원")
+        qm3.metric("최적화 최종 현금결제", f"{quote.final_cash_krw:,}원")
+        qm4.metric("사용 포인트", f"{quote.final_points_used_krw:,}P")
+        st.caption(f"배송 권역: {quote.zone_label} | 통화: {quote.currency} ({quote.final_amount_minor:,} minor)")
+
+        opt_rows = [
+            {
+                "경로": p.label,
+                "현금(원)": p.cash_now_krw,
+                "포인트(P)": p.points_used_krw,
+                "적격": "선택" if (quote.payment_optimization.selected and p.label == quote.payment_optimization.selected.label) else ("적격" if p.eligible else "탈락: " + "; ".join(p.rejection_reasons)),
+            }
+            for p in (quote.payment_optimization.eligible_paths + quote.payment_optimization.rejected_paths)
+        ]
+        if opt_rows:
+            st.dataframe(pd.DataFrame(opt_rows), use_container_width=True, hide_index=True)
+
+        if st.button("견적 확정 → 주문 생성 (PENDING_APPROVAL)", type="primary", key="e2e_create_order"):
+            created = flow.create_order_from_quote(buyer_id=buyer_id, quote=quote)
+            st.session_state["e2e_selected_order_id"] = created.order_id
+            st.success(f"주문 `{created.order_id}` 생성 완료 (상태: {created.status}). 3단계에서 승인을 발급하세요.")
+            st.rerun()
+    except ValueError as exc:
+        st.error(f"견적 생성 오류: {exc}")
+
+    # ---- Step 3~5: 주문 선택 → 승인 / 가상 결제 디버깅 / 환불 ----
+    st.divider()
+    st.markdown("### 3~5단계. 주문 · 승인 · 가상 결제 디버깅 · 환불 (영구 DB 연동)")
+    all_orders = flow.engine.list_orders(buyer_id, limit=30)
+    if not all_orders:
+        st.info("생성된 주문이 없습니다. 위 2단계에서 주문을 생성하세요.")
+        return
+
+    order_ids = [o.order_id for o in all_orders]
+    default_id = st.session_state.get("e2e_selected_order_id")
+    default_idx = order_ids.index(default_id) if default_id in order_ids else 0
+    picked_oid = st.selectbox(
+        "디버깅할 주문 선택 (DB 영구 저장 — 새로고침 유지)",
+        order_ids,
+        index=default_idx,
+        format_func=lambda oid: next(
+            f"{o.order_id} | [{o.status}] {o.title[:30]} | {o.total_krw:,}원 (잔여환불 {o.remaining_refundable_minor:,} {o.currency})"
+            for o in all_orders
+            if o.order_id == oid
+        ),
+        key="e2e_order_picker",
+    )
+    st.session_state["e2e_selected_order_id"] = picked_oid
+    detail = flow.engine.get_order_detail(buyer_id, picked_oid)
+
+    dm1, dm2, dm3, dm4 = st.columns(4)
+    dm1.metric("현재 상태", detail.status)
+    dm2.metric("결제 예정/확정액", f"{detail.total_krw:,}원")
+    dm3.metric("잔여 환불 가능액", f"{detail.remaining_refundable_minor:,} {detail.currency}")
+    dm4.metric("가능한 다음 액션", ", ".join(detail.available_actions) or "종결")
+
+    # 3단계: 승인 발급 / 철회 / 결제 전 취소
+    a_c1, a_c2, a_c3 = st.columns([2, 1, 1])
+    with a_c1:
+        apr_limit = st.number_input(
+            "일회성 승인 원화 한도(원)",
+            min_value=100,
+            value=max(100, int(detail.total_krw)),
+            step=1000,
+            key=f"e2e_apr_limit_{picked_oid}",
+        )
+    with a_c2:
+        st.write("")
+        can_issue = "issue_approval" in detail.available_actions
+        if st.button("일회성 승인 발급", disabled=not can_issue, type="primary", key=f"e2e_btn_issue_{picked_oid}"):
+            issued = flow.issue_approval(buyer_id=buyer_id, order_id=picked_oid, max_krw_limit=int(apr_limit))
+            tokens_map[picked_oid] = {"approval_id": issued.approval_id, "raw_token": issued.raw_token}
+            st.success(f"승인 발급 완료: `{issued.approval_id}` (v{issued.approval_version}, 한도 {apr_limit:,}원)")
+            st.rerun()
+    with a_c3:
+        st.write("")
+        can_cancel = "cancel" in detail.available_actions
+        if st.button("결제 전 주문 취소", disabled=not can_cancel, key=f"e2e_btn_cancel_{picked_oid}"):
+            flow.cancel_order(buyer_id=buyer_id, order_id=picked_oid, reason="UI 디버거 결제 전 취소")
+            tokens_map.pop(picked_oid, None)
+            st.warning(f"주문 `{picked_oid}` 취소 및 활성 승인 철회 완료")
+            st.rerun()
+
+    # 4단계: 가상 결제 실행 & 장애 주입
+    if detail.status == "APPROVED_READY":
+        st.markdown("#### 4단계. 가상 결제 요청 (조건 변동 · 장애 시뮬레이션)")
+        tok_info = tokens_map.get(picked_oid)
+        if not tok_info:
+            st.warning("브라우저 새로고침으로 메모리 내 1회용 원문 토큰이 비워졌습니다. 주문을 취소하거나 새 주문을 생성하세요.")
+        else:
+            p1, p2, p3 = st.columns(3)
+            with p1:
+                live_krw = st.number_input(
+                    "결제 직전 확인 금액(원)",
+                    min_value=100,
+                    value=int(detail.total_krw),
+                    step=1000,
+                    key=f"e2e_live_krw_{picked_oid}",
+                    help="승인 한도보다 높이면 PRICE_DRIFT_EXCEEDED 재승인 차단 디버깅 가능",
+                )
+                pg_behavior = st.selectbox(
+                    "모의 PG 응답 시뮬레이션",
+                    ["approve", "timeout_after_charge", "timeout_before_charge", "require_auth", "decline"],
+                    key=f"e2e_pg_beh_{picked_oid}",
+                )
+            with p2:
+                sim_in_stock = st.checkbox("재고 있음", value=True, key=f"e2e_stock_{picked_oid}")
+                sim_coupon_ok = st.checkbox("쿠폰 유효", value=True, key=f"e2e_cpn_{picked_oid}")
+                sim_on_time = st.checkbox("배송 기한 충족", value=True, key=f"e2e_time_{picked_oid}")
+            with p3:
+                sim_post_fail = st.checkbox(
+                    "결제 후 주문 생성 실패(자동 환불 복구)",
+                    value=False,
+                    key=f"e2e_postfail_{picked_oid}",
+                )
+                if st.button("가상 결제 실행", type="primary", key=f"e2e_btn_pay_{picked_oid}"):
+                    try:
+                        res = flow.execute_mock_payment(
+                            buyer_id=buyer_id,
+                            order_id=picked_oid,
+                            raw_token=tok_info["raw_token"],
+                            live_total_krw=int(live_krw),
+                            in_stock=sim_in_stock,
+                            coupon_valid=sim_coupon_ok,
+                            delivery_on_time=sim_on_time,
+                            pg_behavior=pg_behavior,
+                            simulate_post_payment_order_failure=sim_post_fail,
+                        )
+                        if res.outcome.status == "CONFIRMED":
+                            st.success(f"가상 결제 확정: tx={res.outcome.tx_id}")
+                        else:
+                            st.warning(f"결과({res.outcome.status}): {res.outcome.prompt_korean or res.outcome.message}")
+                        st.rerun()
+                    except (ValueError, PermissionError) as exc:
+                        st.error(f"실행 차단: {exc}")
+
+    # 지연 거래 대조 / 3DS 추가 인증 완료
+    if detail.status == "RESULT_PENDING":
+        rc1, rc2 = st.columns(2)
+        with rc1:
+            if st.button("PG 거래 대조(Reconcile) 실행", type="primary", key=f"e2e_reconcile_{picked_oid}"):
+                r = flow.reconcile_payment(buyer_id=buyer_id, order_id=picked_oid)
+                st.info(f"대조 결과({r.outcome.status}): {r.outcome.message}")
+                st.rerun()
+        with rc2:
+            if st.button("중복 웹훅 2회 발송 디버그", key=f"e2e_webhook_{picked_oid}"):
+                evt_id = f"evt_dbg_{picked_oid}"
+                w1 = flow.deliver_mock_webhook(order_id=picked_oid, event_id=evt_id, tx_id=f"tx_wh_{picked_oid}")
+                w2 = flow.deliver_mock_webhook(order_id=picked_oid, event_id=evt_id, tx_id=f"tx_wh_{picked_oid}")
+                st.success(f"1차: duplicate={w1.duplicate}, status={w1.order_status} / 2차: duplicate={w2.duplicate}")
+                st.rerun()
+
+    if detail.status == "ADDITIONAL_AUTH_REQUIRED":
+        ac1, ac2 = st.columns(2)
+        with ac1:
+            if st.button("3DS/OTP 추가 인증 승인 완료", type="primary", key=f"e2e_auth_ok_{picked_oid}"):
+                flow.complete_additional_auth(buyer_id=buyer_id, order_id=picked_oid, approve=True)
+                st.rerun()
+        with ac2:
+            if st.button("3DS/OTP 추가 인증 거절", key=f"e2e_auth_no_{picked_oid}"):
+                flow.complete_additional_auth(buyer_id=buyer_id, order_id=picked_oid, approve=False)
+                st.rerun()
+
+    # 5단계: 부분 / 전체 환불 (잔여액 기준 + 실패 시뮬레이션)
+    if "refund" in detail.available_actions:
+        st.markdown("#### 5단계. 부분 / 전체 환불 (잔여 가능액 자동 계산)")
+        rf1, rf2, rf3, rf4 = st.columns([1, 2, 1, 1])
+        with rf1:
+            max_r = max(1, int(detail.remaining_refundable_minor))
+            rf_amt = st.number_input(
+                f"환불액 ({detail.currency})",
+                min_value=1,
+                max_value=max_r,
+                value=max(1, max_r // 2),
+                step=100 if detail.currency == "KRW" else 10,
+                key=f"e2e_rf_amt_{picked_oid}",
+            )
+        with rf2:
+            rf_reason = st.text_input("환불 사유", value="부분 환불 디버그", key=f"e2e_rf_reason_{picked_oid}")
+        with rf3:
+            rf_fail = st.checkbox("PG 환불 실패 시뮬", value=False, key=f"e2e_rf_fail_{picked_oid}")
+        with rf4:
+            st.write("")
+            if st.button("환불 요청", type="primary", key=f"e2e_btn_rf_{picked_oid}"):
+                try:
+                    rf_res = flow.refund_order(
+                        buyer_id=buyer_id,
+                        order_id=picked_oid,
+                        amount_minor=int(rf_amt),
+                        reason=rf_reason,
+                        pg_refund_behavior="fail" if rf_fail else "succeed",
+                    )
+                    if rf_res.status == "COMPLETED":
+                        st.success(
+                            f"환불 완료: {rf_res.refund_id} ({rf_res.amount_minor:,} {rf_res.currency}, "
+                            f"잔여 {rf_res.order_detail.remaining_refundable_minor:,})"
+                        )
+                    else:
+                        st.error(f"환불 실패 기록({rf_res.refund_id}) — 잔여 한도는 차감되지 않아 재시도 가능합니다.")
+                    st.rerun()
+                except (ValueError, PermissionError) as exc:
+                    st.error(f"환불 오류: {exc}")
+
+    # 6단계: 디버그 인스펙터 (PG 트레이스 + 감사 타임라인 + 정산 원장)
+    with st.expander("6단계. 가상 PG 요청·응답 트레이스 & 주문 감사 타임라인 (디버그 인스펙터)", expanded=True):
+        snap = flow.get_debug_snapshot(buyer_id, picked_oid)
+        t_col1, t_col2 = st.columns(2)
+        with t_col1:
+            st.markdown("**주문 감사 타임라인**")
+            if detail.audit_logs:
+                st.dataframe(
+                    pd.DataFrame(
+                        [
+                            {"#": l["id"], "액션": l["action"], "요약": l["summary"]}
+                            for l in detail.audit_logs
+                        ]
+                    ),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+        with t_col2:
+            st.markdown("**모의 PG 호출 트레이스**")
+            if snap["pg_debug_trace"]:
+                st.dataframe(pd.DataFrame(snap["pg_debug_trace"]), use_container_width=True, hide_index=True)
+            else:
+                st.caption("아직 모의 PG 호출 이력이 없습니다.")
+        st.json(snap["order_detail"])
+
+
 def render_price_watch_tab(owner: str | None, *, rest_url: str | None = None):
     st.subheader("가격 추이 기록 및 목표가·도착일 알림 (thinking.md)")
     watcher = _price_watch_engine()
@@ -1367,8 +1736,9 @@ def main():
     if notice := st.session_state.pop("quote_notice", None):
         st.info(notice)
 
-    tab_search, tab_pay, tab_cb, tab_sandbox, tab_gov, tab_watch = st.tabs(
+    tab_e2e, tab_search, tab_pay, tab_cb, tab_sandbox, tab_gov, tab_watch = st.tabs(
         [
+            "통합 E2E 구매 · 가상 결제 디버거",
             "상품 검색 & 자연어 요청",
             "결제 경로 · 쿠폰 · 카드 PDF",
             "해외 직구 · 관부가세 · 합배송",
@@ -1377,6 +1747,9 @@ def main():
             "가격 추이 · 목표가 알림",
         ]
     )
+
+    with tab_e2e:
+        render_unified_e2e_flow_tab(owner)
 
     with tab_search:
         nl_text = st.text_input(

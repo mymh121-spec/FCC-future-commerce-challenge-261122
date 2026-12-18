@@ -85,6 +85,7 @@ from fcc_commerce.pg_adapters import MockPaymentGateway
 from fcc_commerce.pii_guard import analyze_pii_entities, redact_sensitive_text
 from fcc_commerce.price_watcher import PriceWatchEngine
 from fcc_commerce.product_matcher import MatchableItem, cluster_cross_market_items
+from fcc_commerce.purchase_flow import UnifiedPurchaseFlowService
 from fcc_commerce.repository import CommerceDatabase
 from fcc_commerce.scenario_runner import run_all_compliance_scenarios
 from fcc_commerce.scheduler import DurableCommerceScheduler
@@ -273,6 +274,40 @@ class ExecutePaymentBody(BaseModel):
     raw_token: str
     live_quote: LiveQuoteCheck
     pg_behavior: str = "approve"
+    simulate_post_payment_order_failure: bool = False
+
+
+class CancelOrderBody(BaseModel):
+    buyer_id: str
+    reason: str = "사용자 요청 취소"
+
+
+class CompleteAuthBody(BaseModel):
+    buyer_id: str
+    attempt_id: str | None = None
+    approve: bool = True
+
+
+class FlowSearchBody(BaseModel):
+    query: str
+    market: str = "ALL"
+    limit: int = 10
+    use_live_search: bool = False
+
+
+class FlowQuoteBody(BaseModel):
+    buyer_id: str
+    offer: dict[str, Any]
+    quantity: int = 1
+    postal_code: str = "04320"
+    common_coupon_krw: int = 0
+    extra_coupon_krw: int = 0
+    extra_coupon_expired: bool = False
+    approved_points: int = 0
+    actual_points: int = 0
+    budget_krw: int | None = None
+    point_policy: PointPolicy = PointPolicy.PRESERVE
+    payment_route: str = "card"
 
 
 class WebhookBody(BaseModel):
@@ -331,13 +366,15 @@ class PriceObservationBody(BaseModel):
 
 class RefundBody(BaseModel):
     buyer_id: str
-    amount_minor: int
+    amount_minor: int | None = None
     reason: str = "구매자 요청 환불"
+    idempotency_key: str | None = None
+    pg_refund_behavior: str = "succeed"
 
 
 class ReconcileBody(BaseModel):
     buyer_id: str
-    attempt_id: str
+    attempt_id: str | None = None
 
 
 class ProductMatchBody(BaseModel):
@@ -454,12 +491,14 @@ def create_app(
     watcher = PriceWatchEngine(db)
     comparator = MarketComparisonEngine()
     pg = MockPaymentGateway()
+    flow = UnifiedPurchaseFlowService(db, pg=pg)
     metrics = MetricsRegistry()
 
     app.state.db = db
     app.state.engine = engine
     app.state.watcher = watcher
     app.state.pg = pg
+    app.state.flow = flow
     app.state.metrics = metrics
     revocation_store = JwtRevocationStore()
     app.state.revocation_store = revocation_store
@@ -759,6 +798,42 @@ def create_app(
     def api_parse_unipass(body: UnipassXmlBody) -> dict[str, Any]:
         return parse_unipass_cargo_xml(body.xml_text).model_dump(mode="json")
 
+    @app.post("/api/v1/flow/search")
+    def api_flow_search(body: FlowSearchBody) -> dict[str, Any]:
+        return flow.search_offers(
+            body.query,
+            market=body.market,
+            limit=body.limit,
+            use_live_search=body.use_live_search,
+        ).model_dump(mode="json")
+
+    @app.post("/api/v1/flow/quote")
+    def api_flow_quote(body: FlowQuoteBody) -> dict[str, Any]:
+        try:
+            return flow.build_quote(**body.model_dump()).model_dump(mode="json")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/v1/debug/pg-trace")
+    def api_pg_debug_trace(order_id: str | None = Query(default=None)) -> dict[str, Any]:
+        return {
+            "provider": pg.provider_name,
+            "charge_call_count": pg.charge_call_count,
+            "events": pg.get_debug_trace(order_id=order_id),
+        }
+
+    @app.get("/api/v1/orders")
+    def api_list_orders(
+        buyer_id: str = Query(...),
+        status: str | None = Query(default=None),
+        limit: int = Query(default=50, ge=1, le=200),
+        authorization: str | None = Header(default=None),
+        x_api_key: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _enforce_trade_auth(buyer_id, authorization, x_api_key, scope="read")
+        items = engine.list_orders(buyer_id, status=status, limit=limit)
+        return {"buyer_id": buyer_id, "orders": [item.model_dump(mode="json") for item in items]}
+
     @app.post("/api/v1/orders")
     def api_create_order(
         body: CreateOrderBody,
@@ -805,6 +880,7 @@ def create_app(
         x_api_key: str | None = Header(default=None),
     ) -> dict[str, Any]:
         _enforce_trade_auth(body.buyer_id, authorization, x_api_key, scope="trade")
+        prev_behavior = pg.next_behavior
         pg.next_behavior = body.pg_behavior
         try:
             outcome = engine.execute_approved_payment(
@@ -813,12 +889,65 @@ def create_app(
                 raw_token=body.raw_token,
                 live_quote=body.live_quote,
                 pg=pg,
+                simulate_post_payment_order_failure=body.simulate_post_payment_order_failure,
             )
             return outcome.model_dump(mode="json")
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        finally:
+            pg.next_behavior = prev_behavior
+
+    @app.post("/api/v1/orders/{order_id}/cancel")
+    def api_cancel_order(
+        order_id: str,
+        body: CancelOrderBody,
+        authorization: str | None = Header(default=None),
+        x_api_key: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _enforce_trade_auth(body.buyer_id, authorization, x_api_key, scope="trade")
+        try:
+            order = engine.cancel_order(buyer_id=body.buyer_id, order_id=order_id, reason=body.reason)
+            return {"order_id": order.order_id, "status": order.status, "reason": body.reason}
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/v1/orders/{order_id}/complete-auth")
+    def api_complete_auth(
+        order_id: str,
+        body: CompleteAuthBody,
+        authorization: str | None = Header(default=None),
+        x_api_key: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _enforce_trade_auth(body.buyer_id, authorization, x_api_key, scope="trade")
+        try:
+            res = flow.complete_additional_auth(
+                buyer_id=body.buyer_id,
+                order_id=order_id,
+                attempt_id=body.attempt_id,
+                approve=body.approve,
+            )
+            return res.outcome.model_dump(mode="json")
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/v1/orders/{order_id}/detail")
+    def api_get_order_detail(
+        order_id: str,
+        buyer_id: str = Query(...),
+        authorization: str | None = Header(default=None),
+        x_api_key: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _enforce_trade_auth(buyer_id, authorization, x_api_key, scope="read")
+        try:
+            return flow.get_debug_snapshot(buyer_id, order_id)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
 
     @app.get("/api/v1/orders/{order_id}")
     def api_get_order(
@@ -865,10 +994,16 @@ def create_app(
     ) -> dict[str, Any]:
         _enforce_trade_auth(body.buyer_id, authorization, x_api_key, scope="trade")
         try:
-            res = engine.reconcile_pending_payment(buyer_id=body.buyer_id, attempt_id=body.attempt_id, pg=pg)
-            return res.model_dump(mode="json")
+            res = flow.reconcile_payment(
+                buyer_id=body.buyer_id,
+                order_id=order_id,
+                attempt_id=body.attempt_id,
+            )
+            return res.outcome.model_dump(mode="json")
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/v1/orders/{order_id}/refund")
     def api_refund(
@@ -879,12 +1014,13 @@ def create_app(
     ) -> dict[str, Any]:
         _enforce_trade_auth(body.buyer_id, authorization, x_api_key, scope="trade")
         try:
-            rf = engine.request_refund(
+            rf = flow.refund_order(
                 buyer_id=body.buyer_id,
                 order_id=order_id,
                 amount_minor=body.amount_minor,
                 reason=body.reason,
-                pg=pg,
+                pg_refund_behavior=body.pg_refund_behavior,
+                idempotency_key=body.idempotency_key,
             )
             return {
                 "refund_id": rf.refund_id,
@@ -892,6 +1028,7 @@ def create_app(
                 "amount_minor": rf.amount_minor,
                 "is_partial": rf.is_partial,
                 "status": rf.status,
+                "remaining_refundable_minor": rf.order_detail.remaining_refundable_minor,
             }
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc

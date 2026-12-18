@@ -177,8 +177,9 @@ def create_order_from_search_offer(
     is_affiliated: bool = True,
     commission_bps: int = 300,
     ttl_seconds: int = 300,
+    auto_approve: bool = True,
 ) -> SearchOfferOrderBundle:
-    """실시간 검색 결과(direct_shipping dict)를 정규화해 국내 도서산간 배송비 반영 주문과 일회성 승인을 발급한다."""
+    """실시간 검색 결과(direct_shipping dict)를 정규화해 국내 도서산간 배송비 반영 주문과 선택적 일회성 승인을 발급한다."""
     if not (len(postal_code) == 5 and postal_code.isdigit()):
         raise ValueError("한국 수령지 우편번호 5자리가 필요합니다.")
     if quantity < 1:
@@ -214,16 +215,21 @@ def create_order_from_search_offer(
         is_affiliated=is_affiliated,
         commission_bps=commission_bps,
     )
-    approval = engine.issue_one_time_approval(
-        buyer_id=buyer_id,
-        order_id=order.order_id,
-        max_krw_limit=total_krw,
-        ttl_seconds=ttl_seconds,
-    )
+    approval_id = ""
+    raw_token = ""
+    if auto_approve:
+        approval = engine.issue_one_time_approval(
+            buyer_id=buyer_id,
+            order_id=order.order_id,
+            max_krw_limit=total_krw,
+            ttl_seconds=ttl_seconds,
+        )
+        approval_id = approval.approval_id
+        raw_token = approval.raw_token
     return SearchOfferOrderBundle(
         order_id=order.order_id,
-        approval_id=approval.approval_id,
-        raw_token=approval.raw_token,
+        approval_id=approval_id,
+        raw_token=raw_token,
         title=order.title,
         seller=order.seller,
         market=cand.market,

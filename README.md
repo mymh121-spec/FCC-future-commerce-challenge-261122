@@ -71,3 +71,22 @@
 - 견적 후 쿠폰이 만료되면 다른 유효 후보를 다시 찾고, 없으면 필요한 변경만 묻는다.
 - 반복 승인이 해제된 대기 주문은 실행되지 않는다.
 - 결제 응답 유실 후 성공 알림이 두 번 와도 주문은 한 번만 확정된다.
+
+## 통합 E2E 구매 흐름 · 가상 결제 디버거
+
+실제 PG 연동 없이 **검색 → 견적·결제 최적화 → 주문 생성 → 승인 발급/취소 → 가상 결제(장애/3DS/가격 변동/지연 대조) → 부분·전액 환불 및 정산**까지 한 흐름으로 검증·디버깅할 수 있는 통합 레이어를 제공한다.
+
+- **통합 서비스**: `fcc_commerce/purchase_flow.py` (`UnifiedPurchaseFlowService`)
+- **가상 PG 트레이스 & 장애 주입**: `fcc_commerce/pg_adapters.py` (`MockPaymentGateway`: `succeed`, `require_auth`, `fail`, `timeout_after_charge`, `next_refund_behavior`, `complete_auth`, `get_debug_trace`)
+- **CLI 원스톱 디버그 실행**:
+  ```bash
+  python -m fcc_commerce.cli e2e-flow --pg-behavior timeout_after_charge --refund-ratio 0.5
+  python -m fcc_commerce.cli e2e-flow --pg-behavior require_auth --price-drift-krw 2000 --refund-ratio 1.0
+  ```
+- **FastAPI REST 엔드포인트 (`fcc_commerce/api_server.py`) & SDK (`fcc_commerce/api_client.py`)**:
+  - `POST /api/v1/flow/search`, `POST /api/v1/flow/quote`
+  - `GET /api/v1/orders`, `GET /api/v1/orders/{order_id}/detail`
+  - `POST /api/v1/orders/{order_id}/cancel`, `POST /api/v1/orders/{order_id}/complete-auth`
+  - `POST /api/v1/orders/{order_id}/execute`, `/reconcile`, `/refund`
+  - `GET /api/v1/debug/pg-trace`
+- **Streamlit UI (`api_data/search_app.py`)**: `통합 E2E 구매 · 가상 결제 디버거` 탭에서 6단계 전체 상태, 주문별 잔여 환불 가능액, PG 호출 트레이스 및 감사 로그를 한 화면에서 확인·제어할 수 있다.

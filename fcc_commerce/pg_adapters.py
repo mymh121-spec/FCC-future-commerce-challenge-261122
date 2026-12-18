@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import os
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Protocol
 from uuid import uuid4
@@ -48,6 +49,24 @@ class PgRefundResult(BaseModel):
     message: str = ""
 
 
+class PgDebugEvent(BaseModel):
+    """가상 PG 요청·응답 디버깅 추적 이벤트."""
+
+    seq: int
+    timestamp: str
+    action: str  # charge | query_transaction | complete_auth | refund
+    order_id: str | None = None
+    attempt_id: str | None = None
+    idempotency_key: str | None = None
+    tx_id: str | None = None
+    amount_minor: int = 0
+    currency: str = "KRW"
+    behavior: str = "approve"
+    outcome: str = ""
+    succeeded: bool = True
+    message: str = ""
+
+
 class PaymentGateway(Protocol):
     provider_name: str
 
@@ -74,10 +93,55 @@ class MockPaymentGateway:
         self.provider_name = provider_name
         # approve | timeout_after_charge | timeout_before_charge | decline | require_auth
         self.next_behavior: str = "approve"
+        # succeed | fail
+        self.next_refund_behavior: str = "succeed"
         self._records_by_idem: dict[str, PgChargeResult] = {}
         self._records_by_tx: dict[str, PgChargeResult] = {}
         self.charge_call_count: int = 0
         self.refunds: list[PgRefundResult] = []
+        self.debug_trace: list[PgDebugEvent] = []
+
+    def _log_debug(
+        self,
+        *,
+        action: str,
+        order_id: str | None = None,
+        attempt_id: str | None = None,
+        idempotency_key: str | None = None,
+        tx_id: str | None = None,
+        amount_minor: int = 0,
+        currency: str = "KRW",
+        behavior: str = "",
+        outcome: str = "",
+        succeeded: bool = True,
+        message: str = "",
+    ) -> None:
+        self.debug_trace.append(
+            PgDebugEvent(
+                seq=len(self.debug_trace) + 1,
+                timestamp=datetime.now(timezone.utc).isoformat(),
+                action=action,
+                order_id=order_id,
+                attempt_id=attempt_id,
+                idempotency_key=idempotency_key,
+                tx_id=tx_id,
+                amount_minor=amount_minor,
+                currency=currency,
+                behavior=behavior,
+                outcome=outcome,
+                succeeded=succeeded,
+                message=message,
+            )
+        )
+
+    def get_debug_trace(self, *, order_id: str | None = None) -> list[dict[str, Any]]:
+        events = self.debug_trace
+        if order_id is not None:
+            events = [e for e in events if e.order_id == order_id]
+        return [e.model_dump(mode="json") for e in events]
+
+    def clear_debug_trace(self) -> None:
+        self.debug_trace.clear()
 
     def charge(
         self,
@@ -92,7 +156,21 @@ class MockPaymentGateway:
         self.charge_call_count += 1
         # 같은 멱등성 키 재요청은 새 과금 없이 기존 거래 결과를 반환한다.
         if idempotency_key in self._records_by_idem:
-            return self._records_by_idem[idempotency_key]
+            cached = self._records_by_idem[idempotency_key]
+            self._log_debug(
+                action="charge",
+                order_id=order_id,
+                attempt_id=attempt_id,
+                idempotency_key=idempotency_key,
+                tx_id=cached.tx_id,
+                amount_minor=amount_minor,
+                currency=currency,
+                behavior="idempotent_replay",
+                outcome=cached.outcome.value,
+                succeeded=cached.outcome == PgOutcome.APPROVED,
+                message="동일 멱등성 키 캐시 응답 반환(중복 과금 차단)",
+            )
+            return cached
 
         behavior = self.next_behavior
         if behavior == "decline":
@@ -105,6 +183,18 @@ class MockPaymentGateway:
                 message="카드 한도 초과 또는 결제 거절",
             )
             self._records_by_idem[idempotency_key] = res
+            self._log_debug(
+                action="charge",
+                order_id=order_id,
+                attempt_id=attempt_id,
+                idempotency_key=idempotency_key,
+                amount_minor=amount_minor,
+                currency=currency,
+                behavior=behavior,
+                outcome=res.outcome.value,
+                succeeded=False,
+                message=res.message,
+            )
             return res
 
         if behavior == "require_auth":
@@ -119,6 +209,20 @@ class MockPaymentGateway:
                 message="추가 본인 인증(OTP/3DS)이 필요합니다.",
             )
             self._records_by_idem[idempotency_key] = res
+            self._records_by_tx[res.tx_id or ""] = res
+            self._log_debug(
+                action="charge",
+                order_id=order_id,
+                attempt_id=attempt_id,
+                idempotency_key=idempotency_key,
+                tx_id=res.tx_id,
+                amount_minor=amount_minor,
+                currency=currency,
+                behavior=behavior,
+                outcome=res.outcome.value,
+                succeeded=False,
+                message=res.message,
+            )
             return res
 
         if behavior == "timeout_after_charge":
@@ -134,7 +238,7 @@ class MockPaymentGateway:
             )
             self._records_by_idem[idempotency_key] = settled
             self._records_by_tx[settled.tx_id or ""] = settled
-            return PgChargeResult(
+            timeout_res = PgChargeResult(
                 provider=self.provider_name,
                 outcome=PgOutcome.TIMEOUT,
                 idempotency_key=idempotency_key,
@@ -142,9 +246,23 @@ class MockPaymentGateway:
                 currency=currency,
                 message="결제 응답 시간 초과 — 거래 상태 조회 필요",
             )
+            self._log_debug(
+                action="charge",
+                order_id=order_id,
+                attempt_id=attempt_id,
+                idempotency_key=idempotency_key,
+                tx_id=settled.tx_id,
+                amount_minor=amount_minor,
+                currency=currency,
+                behavior=behavior,
+                outcome=timeout_res.outcome.value,
+                succeeded=False,
+                message="PG 내부 승인 완료 후 응답 유실 시뮬레이션",
+            )
+            return timeout_res
 
         if behavior == "timeout_before_charge":
-            return PgChargeResult(
+            timeout_res = PgChargeResult(
                 provider=self.provider_name,
                 outcome=PgOutcome.TIMEOUT,
                 idempotency_key=idempotency_key,
@@ -152,6 +270,19 @@ class MockPaymentGateway:
                 currency=currency,
                 message="PG 도달 전 네트워크 시간 초과",
             )
+            self._log_debug(
+                action="charge",
+                order_id=order_id,
+                attempt_id=attempt_id,
+                idempotency_key=idempotency_key,
+                amount_minor=amount_minor,
+                currency=currency,
+                behavior=behavior,
+                outcome=timeout_res.outcome.value,
+                succeeded=False,
+                message=timeout_res.message,
+            )
+            return timeout_res
 
         res = PgChargeResult(
             provider=self.provider_name,
@@ -164,33 +295,132 @@ class MockPaymentGateway:
         )
         self._records_by_idem[idempotency_key] = res
         self._records_by_tx[res.tx_id or ""] = res
+        self._log_debug(
+            action="charge",
+            order_id=order_id,
+            attempt_id=attempt_id,
+            idempotency_key=idempotency_key,
+            tx_id=res.tx_id,
+            amount_minor=amount_minor,
+            currency=currency,
+            behavior=behavior,
+            outcome=res.outcome.value,
+            succeeded=True,
+            message=res.message,
+        )
+        return res
+
+    def complete_auth(self, *, tx_id: str, approve: bool = True) -> PgChargeResult:
+        """3DS/OTP 추가 인증 완료(승인 또는 거절)를 모의 PG 내부 상태에 반영한다."""
+        existing = self._records_by_tx.get(tx_id)
+        if existing is None:
+            res = PgChargeResult(
+                provider=self.provider_name,
+                outcome=PgOutcome.NOT_FOUND,
+                idempotency_key="",
+                amount_minor=0,
+                currency="KRW",
+                message=f"추가 인증 대기 거래({tx_id})를 찾을 수 없습니다.",
+            )
+            self._log_debug(
+                action="complete_auth",
+                tx_id=tx_id,
+                behavior="approve" if approve else "decline",
+                outcome=res.outcome.value,
+                succeeded=False,
+                message=res.message,
+            )
+            return res
+
+        if approve:
+            settled_tx = f"tx_{uuid4().hex[:12]}"
+            res = PgChargeResult(
+                provider=self.provider_name,
+                outcome=PgOutcome.APPROVED,
+                tx_id=settled_tx,
+                idempotency_key=existing.idempotency_key,
+                amount_minor=existing.amount_minor,
+                currency=existing.currency,
+                message="추가 본인 인증(3DS/OTP) 완료 및 결제 승인",
+            )
+            self._records_by_idem[existing.idempotency_key] = res
+            self._records_by_tx[tx_id] = res
+            self._records_by_tx[settled_tx] = res
+        else:
+            res = PgChargeResult(
+                provider=self.provider_name,
+                outcome=PgOutcome.DECLINED,
+                tx_id=tx_id,
+                idempotency_key=existing.idempotency_key,
+                amount_minor=existing.amount_minor,
+                currency=existing.currency,
+                message="추가 본인 인증(3DS/OTP) 실패 또는 사용자 취소",
+            )
+            self._records_by_idem[existing.idempotency_key] = res
+            self._records_by_tx[tx_id] = res
+
+        self._log_debug(
+            action="complete_auth",
+            idempotency_key=res.idempotency_key,
+            tx_id=res.tx_id,
+            amount_minor=res.amount_minor,
+            currency=res.currency,
+            behavior="approve" if approve else "decline",
+            outcome=res.outcome.value,
+            succeeded=approve,
+            message=res.message,
+        )
         return res
 
     def query_transaction(self, *, idempotency_key: str, tx_id: str | None = None) -> PgChargeResult:
         if idempotency_key in self._records_by_idem:
-            return self._records_by_idem[idempotency_key]
-        if tx_id and tx_id in self._records_by_tx:
-            return self._records_by_tx[tx_id]
-        return PgChargeResult(
-            provider=self.provider_name,
-            outcome=PgOutcome.NOT_FOUND,
+            res = self._records_by_idem[idempotency_key]
+        elif tx_id and tx_id in self._records_by_tx:
+            res = self._records_by_tx[tx_id]
+        else:
+            res = PgChargeResult(
+                provider=self.provider_name,
+                outcome=PgOutcome.NOT_FOUND,
+                idempotency_key=idempotency_key,
+                amount_minor=0,
+                currency="KRW",
+                message="해당 멱등성 키의 결제 기록이 PG에 없습니다.",
+            )
+        self._log_debug(
+            action="query_transaction",
             idempotency_key=idempotency_key,
-            amount_minor=0,
-            currency="KRW",
-            message="해당 멱등성 키의 결제 기록이 PG에 없습니다.",
+            tx_id=res.tx_id or tx_id,
+            amount_minor=res.amount_minor,
+            currency=res.currency,
+            behavior="query",
+            outcome=res.outcome.value,
+            succeeded=res.outcome == PgOutcome.APPROVED,
+            message=res.message,
         )
+        return res
 
     def refund(self, *, tx_id: str, amount_minor: int, currency: str, reason: str) -> PgRefundResult:
+        fail_now = self.next_refund_behavior == "fail"
         res = PgRefundResult(
             provider=self.provider_name,
             tx_id=tx_id,
-            refund_tx_id=f"rf_{uuid4().hex[:10]}",
-            refunded_minor=amount_minor,
+            refund_tx_id="" if fail_now else f"rf_{uuid4().hex[:10]}",
+            refunded_minor=0 if fail_now else amount_minor,
             currency=currency,
-            succeeded=True,
-            message=f"환불 완료 ({reason})",
+            succeeded=not fail_now,
+            message=f"모의 PG 환불 실패 시뮬레이션 ({reason})" if fail_now else f"환불 완료 ({reason})",
         )
         self.refunds.append(res)
+        self._log_debug(
+            action="refund",
+            tx_id=tx_id,
+            amount_minor=amount_minor,
+            currency=currency,
+            behavior=self.next_refund_behavior,
+            outcome="failed" if fail_now else "refunded",
+            succeeded=res.succeeded,
+            message=res.message,
+        )
         return res
 
 
