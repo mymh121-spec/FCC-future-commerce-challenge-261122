@@ -100,11 +100,18 @@ def suggest_search(text: str, *, base_url: str, api_key: str, model: str, market
             "model": model.strip(),
             "messages": [{"role": "system", "content": prompt}, {"role": "user", "content": safe_text}],
             "stream": False,
-            "max_tokens": 512,
+            # Some routed models count reasoning against the same output limit as the JSON.
+            "max_tokens": 2048,
+            "response_format": {"type": "json_object"},
         },
     )
     try:
-        content = response["choices"][0]["message"]["content"]
+        choice = response["choices"][0]
+        if not isinstance(choice, dict):
+            raise ValueError
+        if choice.get("finish_reason") == "length":
+            raise FreeLLMAPIError("모델이 답변을 끝내지 못했습니다. 다른 모델을 선택하거나 기본 검색을 이용하세요.")
+        content = choice["message"]["content"]
         if not isinstance(content, str):
             raise ValueError
         fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", content.strip(), re.DOTALL | re.IGNORECASE)

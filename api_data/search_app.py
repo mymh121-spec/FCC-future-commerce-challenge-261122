@@ -1856,6 +1856,9 @@ def main():
         render_unified_e2e_flow_tab(owner)
 
     with tab_search:
+        st.caption(
+            "API 키 없이 시작할 수 있습니다. 구매 요청을 문장으로 적거나 아래 상품명 입력란에서 바로 검색하세요."
+        )
         nl_text = st.text_input(
             "자연어 구매 요청 (선택)",
             placeholder="예: 생수 두 묶음을 금요일까지 2만 원 안에서 사줘",
@@ -1879,7 +1882,10 @@ def main():
                 else parsed.requested_quantity
             )
             budget_disp = parsed_dict.get("budget_krw", parsed.budget_krw) if parsed_dict else parsed.budget_krw
-            summary_parts = [f"상품어: `{kw_disp}`", f"수량: {qty_disp}"]
+            market_hint = parsed.market_hint if parsed.market_hint in MARKETS else None
+            summary_parts = [f"기본 분석 · 검색어: `{kw_disp}`", f"수량: {qty_disp}"]
+            if market_hint:
+                summary_parts.append(f"구매 국가: {MARKETS[market_hint]}")
             if budget_disp:
                 summary_parts.append(f"예산: {budget_disp:,}원")
             if parsed.deadline_kr:
@@ -1890,9 +1896,12 @@ def main():
             st.success(" / ".join(summary_parts))
             for q in parsed.ambiguity_questions:
                 st.warning(q)
-            if st.button("파싱한 검색어를 아래 입력창에 적용"):
+            st.caption("수량·예산·기한은 확인용입니다. 적용한 조건을 검토한 뒤 검색하세요.")
+            apply_label = "검색어와 구매 국가 적용" if market_hint else "검색어 적용"
+            if st.button(apply_label, key="apply_basic_search"):
                 st.session_state.keyword = kw_disp
-                st.rerun()
+                if market_hint:
+                    st.session_state.search_market = market_hint
 
         market = st.selectbox("구매 국가 / 채널", list(MARKETS), format_func=MARKETS.get, key="search_market")
         if MODEL_PATH.is_dir():

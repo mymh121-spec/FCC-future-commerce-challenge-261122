@@ -231,7 +231,7 @@ curl -fL https://alphacephei.com/vosk/models/vosk-model-small-ko-0.22.zip -o .ve
 
 개인용 화면에서는 로그인 없이 [구매 선호와 검색 피드백](../buyer%20data/server/README.md)을 관리한다. 배송지와 연락처는 [고객 기기용 저장 명령](../buyer%20data/local/README.md)으로 관리한다.
 
-### FreeLLMAPI로 구매 조건 정리
+### Windows에서 실행
 
 Windows에서는 저장소 최상위 폴더에서 다음 명령으로 검색 화면을 실행한다. 처음 한 번만 가상 환경을 만들고 패키지를 설치한다.
 
@@ -240,6 +240,12 @@ python.exe -m venv .venv-search
 .\.venv-search\Scripts\python.exe -m pip install -r api_data/requirements-search.txt
 .\.venv-search\Scripts\python.exe -m streamlit run api_data/search_app.py --server.address=127.0.0.1 --browser.gatherUsageStats=false
 ```
+
+### 키 없이 구매 조건 정리
+
+**상품 검색 & 자연어 요청** 탭에서 **FreeLLMAPI 사용**을 꺼 둔다. FreeLLMAPI를 설치하거나 계정을 만들 필요가 없다. 예를 들어 `일본에서 만년필 F촉 두 개를 총 5만 원 안에서 찾아줘`를 입력하면 기본 규칙으로 검색어와 구매 국가, 수량, 예산을 정리한다. **검색어와 구매 국가 적용**을 눌러 아래 검색란을 채운다. 구매 국가가 불분명하면 기존 선택을 유지한다. 검색어와 국가를 직접 수정해 **검색**할 수도 있다. 판매처 검색에는 인터넷이 필요하다.
+
+### FreeLLMAPI로 구매 조건 정리
 
 1. 이 PC에서 [FreeLLMAPI](https://github.com/tashfeenahmed/freellmapi)를 실행한다. 각자 대시보드의 **Keys**에서 본인 모델 제공자 키를 등록하고 **통합 키**를 복사한다.
 2. FCC의 **상품 검색 & 자연어 요청** 탭에서 **FreeLLMAPI 사용**을 켠다. 데스크톱 앱은 `http://127.0.0.1:31415/v1`, 같은 PC의 기본 서버는 `http://127.0.0.1:3001/v1`을 선택한다. 모델은 `auto` 또는 대시보드에 표시된 모델 ID를 쓴다.

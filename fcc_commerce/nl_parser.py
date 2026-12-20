@@ -45,6 +45,7 @@ _WEEKDAYS: dict[str, int] = {
 }
 
 _MARKET_HINTS: dict[str, tuple[str, ...]] = {
+    "KR": ("한국에서", "국내에서", "한국 판매처", "국내 판매처"),
     "US": ("미국", "아마존", "미국 직구"),
     "JP": ("일본", "라쿠텐", "일본 직구"),
     "CN": ("중국", "알리", "알리익스프레스", "중국 직구"),
@@ -60,10 +61,12 @@ _MARKET_HINTS: dict[str, tuple[str, ...]] = {
 }
 
 _ONE_OFF_RE = re.compile(r"이번에는\s*다른\s*걸?로|이번\s*회차.*변경|이번만\s*다른|건너뛰고\s*다른")
+_BUDGET_PREFIX = r"(?:\b(?:총|예산)\s*)?"
+_BUDGET_SUFFIX = r"\s*(?:안에서|이내로?|이하로?|까지|한도|예산|에(?=\s|$))?"
 _BUDGET_MAN_RE = re.compile(
-    r"(?P<man>\d+(?:\.\d+)?)\s*만\s*(?:(?P<chon>\d+)\s*천)?\s*원?\s*(?:안에서|이내|이하|까지|한도|예산)?"
+    _BUDGET_PREFIX + r"(?P<man>\d+(?:\.\d+)?)\s*만\s*(?:(?P<chon>\d+)\s*천)?\s*원?" + _BUDGET_SUFFIX
 )
-_BUDGET_WON_RE = re.compile(r"(?P<won>\d{1,3}(?:,\d{3})+|\d{4,})\s*원\s*(?:안에서|이내|이하|까지|한도|예산)?")
+_BUDGET_WON_RE = re.compile(_BUDGET_PREFIX + r"(?P<won>\d{1,3}(?:,\d{3})+|\d{4,})\s*원" + _BUDGET_SUFFIX)
 _QTY_KO_RE = re.compile(r"(?P<word>한|두|세|네|다섯|여섯|일곱|여덟|아홉|열)\s*(?P<unit>묶음|박스|세트|개|병|팩|통|캔)")
 _QTY_NUM_RE = re.compile(r"(?P<num>\d+)\s*(?P<unit>묶음|박스|세트|개|병|팩|통|캔)")
 _ISO_DATE_RE = re.compile(r"(?P<y>\d{4})[-./](?P<m>\d{1,2})[-./](?P<d>\d{1,2})")
@@ -82,6 +85,8 @@ class ParsedPurchaseRequest(BaseModel):
     deadline_kr: datetime | None = None
     deadline_source_text: str | None = None
     markets: list[str] = Field(default_factory=lambda: ["KR"])
+    # 기본값 KR과 사용자가 지정한 국가를 구분해 검색 화면의 기존 선택을 보존한다.
+    market_hint: str | None = Field(default=None, exclude=True)
     priority: str = "가격 우선"
     point_policy: PointPolicy = PointPolicy.UNSPECIFIED
     direct_selection_required: bool = True
@@ -173,8 +178,9 @@ def parse_purchase_request(text: str, *, now: datetime | None = None) -> ParsedP
     elif m := _QTY_NUM_RE.search(working):
         requested_qty = int(m.group("num"))
         qty_unit = m.group("unit")
-        # 규격 표현(예: 2L x 6병)은 상품명에 남기되 묶음 주문 수량만 제거
-        if qty_unit in ("묶음", "박스", "세트"):
+        # 2L x 6병, 10개입 같은 포장 규격은 검색어에 남긴다.
+        standalone_count = qty_unit == "개" and not re.search(r"[xX×*]\s*$", working[: m.start()])
+        if qty_unit in ("묶음", "박스", "세트") or (standalone_count and not working[m.end() :].startswith("입")):
             working = working[: m.start()] + " " + working[m.end() :]
 
     # 4. 시장 힌트
@@ -185,8 +191,6 @@ def parse_purchase_request(text: str, *, now: datetime | None = None) -> ParsedP
                 if code not in markets:
                     markets.append(code)
                 working = working.replace(hint, " ")
-    if not markets:
-        markets = ["KR"]
 
     # 5. 포인트 정책 & 우선순위
     point_policy = PointPolicy.UNSPECIFIED
@@ -209,7 +213,7 @@ def parse_purchase_request(text: str, *, now: datetime | None = None) -> ParsedP
         cleaned.strip(),
     )
     cleaned = re.sub(r"\b(?:을|를|은|는|이|가|로|으로|에서|까지|안에서|이내|이하)\b", " ", cleaned)
-    cleaned = re.sub(r"(?:을|를|으로|로)$", "", cleaned.strip())
+    cleaned = re.sub(r"(?:을|를|으로)$", "", cleaned.strip())
     keyword = " ".join(cleaned.split()) or normalized
 
     spec = normalize_product_spec(normalized, requested_quantity=requested_qty)
@@ -232,7 +236,8 @@ def parse_purchase_request(text: str, *, now: datetime | None = None) -> ParsedP
         budget_krw=budget_krw,
         deadline_kr=deadline_kr,
         deadline_source_text=deadline_src,
-        markets=markets,
+        markets=markets or ["KR"],
+        market_hint=markets[0] if len(markets) == 1 else None,
         priority=priority,
         point_policy=point_policy,
         direct_selection_required=True,
