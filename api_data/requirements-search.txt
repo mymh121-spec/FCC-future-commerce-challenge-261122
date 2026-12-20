@@ -1,2 +1,12 @@
-streamlit[auth]>=1.67,<2
+streamlit[auth]>=1.54,<2
+httpx>=0.27
+pydantic>=2.10
+SQLAlchemy>=2.0
+cachetools>=5.5
+tenacity>=9.0
+opentelemetry-api>=1.28
+cryptography>=43.0
+tzdata
+altair>=5.4
+pandas>=2.2
 vosk==0.3.45

@@ -87,6 +87,7 @@ from direct_shipping import (  # noqa: E402
     search,
     search_storefronts_async,
 )
+from freellmapi_panel import render_freellmapi, reset_suggestion  # noqa: E402
 from market_rates import get_market_rates  # noqa: E402
 from offer_ranking import OfferRanker  # noqa: E402
 from stablecoin_shops import search_stablecoin_shops_async  # noqa: E402
@@ -1858,10 +1859,13 @@ def main():
         nl_text = st.text_input(
             "자연어 구매 요청 (선택)",
             placeholder="예: 생수 두 묶음을 금요일까지 2만 원 안에서 사줘",
+            key="search_request",
+            on_change=reset_suggestion,
         )
-        if nl_text.strip():
+        has_suggestion = render_freellmapi(nl_text, MARKETS)
+        if nl_text.strip() and not has_suggestion:
             parsed_dict = None
-            if rest_ready:
+            if rest_ready and not st.session_state.get("fcc_use_free"):
                 try:
                     with FccApiClient(api_url, timeout=3.0) as client:
                         parsed_dict = client.parse_request(nl_text)
@@ -1890,7 +1894,7 @@ def main():
                 st.session_state.keyword = kw_disp
                 st.rerun()
 
-        market = st.selectbox("구매 국가 / 채널", list(MARKETS), format_func=MARKETS.get)
+        market = st.selectbox("구매 국가 / 채널", list(MARKETS), format_func=MARKETS.get, key="search_market")
         if MODEL_PATH.is_dir():
             st.audio_input(
                 "한국어로 말하기",
