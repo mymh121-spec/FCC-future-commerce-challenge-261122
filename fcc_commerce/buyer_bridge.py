@@ -12,7 +12,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
-from fcc_commerce.bridge import offer_dict_to_canonical
+from fcc_commerce.bridge import offer_dict_to_canonical, search_subtotal_krw
 from fcc_commerce.kr_shipping_rules import estimate_kr_domestic_shipping
 from fcc_commerce.models import FulfillmentRoute, to_minor_units
 from fcc_commerce.order_engine import OrderWorkflowEngine
@@ -188,8 +188,8 @@ def create_order_from_search_offer(
         raise ValueError("수량은 1 이상이어야 합니다.")
 
     cand = offer_dict_to_canonical(item, rates_payload=rates, requested_quantity=quantity)
-    base_krw = cand.known_subtotal_krw
-    if (base_krw is None or base_krw <= 0) and item.get("total_krw"):
+    base_krw = search_subtotal_krw(cand)
+    if base_krw is None and not item.get("price") and item.get("total_krw"):
         base_krw = int(item["total_krw"]) * quantity
     if base_krw is None or base_krw <= 0:
         raise ValueError("원화 기준 금액을 확인할 수 없는 검색 결과는 주문으로 생성할 수 없습니다.")

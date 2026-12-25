@@ -448,6 +448,7 @@ class MainCommerceAgent:
             comparison = self._comparator.evaluate(
                 all_candidates,
                 constraints,
+                search_keyword=parsed.keyword,
                 cross_border_enricher=lambda c: self._shipping.enrich_candidate(c, usd_to_krw=usd_rate),
             )
 

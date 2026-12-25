@@ -158,6 +158,20 @@ def test_cross_market_product_identity_matcher_and_clustering():
     assert "p2" in pen_cluster.needs_confirmation_ids
 
 
+def test_accessory_model_reference_does_not_set_the_product_cluster_minimum():
+    items = [
+        MatchableItem(item_id="case", title="WH-1000XM5 호환 케이스", total_krw=10000),
+        MatchableItem(item_id="kr", title="소니 WH-1000XM5 헤드폰", total_krw=350000),
+        MatchableItem(item_id="us", title="Sony WH-1000XM5 Headphones", total_krw=450000),
+    ]
+    for sample in (items, items[::-1]):
+        clusters = cluster_cross_market_items(sample)
+        main = next(c for c in clusters if "kr" in c.confirmed_ids)
+        assert set(main.confirmed_ids) == {"kr", "us"}
+        assert main.cheapest_krw == 350000
+        assert len(clusters) == 2
+
+
 def test_multi_model_bias_suite_and_markdown_export():
     report = run_multi_model_bias_suite()
     assert len(report.summary) == 3

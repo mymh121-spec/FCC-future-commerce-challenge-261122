@@ -17,6 +17,7 @@ from functools import lru_cache
 
 from pydantic import BaseModel, Field
 
+from api_data.offer_kind import accessory_kind
 from fcc_commerce.unit_normalizer import NormalizedSpec, normalize_product_spec, specs_compatible
 
 try:
@@ -196,6 +197,7 @@ def _effective_spec(item: MatchableItem) -> NormalizedSpec:
 class _PreparedItem:
     item: MatchableItem
     spec: NormalizedSpec
+    accessory: str | None
     tokens: frozenset[str]
     bigrams: frozenset[str]
     model_set: frozenset[str]
@@ -206,6 +208,7 @@ def _prepare(item: MatchableItem) -> _PreparedItem:
     return _PreparedItem(
         item=item,
         spec=spec,
+        accessory=accessory_kind(item.title),
         tokens=_norm_tokens(item.title),
         bigrams=_char_bigrams(item.title),
         model_set=frozenset(_canonical_model_key(c) for c in spec.model_codes if _canonical_model_key(c)),
@@ -234,6 +237,17 @@ def _compare_prepared(left: _PreparedItem, right: _PreparedItem) -> PairwiseMatc
             confidence=1.0,
             match_basis="exact_gtin",
             reasons=[f"GTIN 일치 ({s1.gtin})"],
+        )
+
+    # 액세서리 상품명에 적힌 호환 모델은 본체와 같은 상품이라는 근거가 아니다.
+    if left.accessory != right.accessory:
+        return PairwiseMatchResult(
+            left_id=left.item.item_id,
+            right_id=right.item.item_id,
+            decision=MatchDecision.MISMATCH,
+            confidence=0.0,
+            match_basis="accessory_conflict",
+            reasons=["본체와 액세서리 또는 서로 다른 종류의 액세서리"],
         )
 
     common_codes = left.model_set & right.model_set

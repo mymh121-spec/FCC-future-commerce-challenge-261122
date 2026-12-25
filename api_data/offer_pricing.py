@@ -35,7 +35,7 @@ def _is_plain_digits(text: str) -> bool:
 
 
 def price_priority_score(relevance: float, total_krw: str, cheapest_krw: str) -> float:
-    """관련도 점수에 최저가 대비 가격 페널티를 반영한다. 가격을 모르면 완만한 페널티를 준다."""
+    """기존 점수 API와 벤치마크용. 감점 상한이 있어 가격순 정렬에는 사용하지 않는다."""
     if not _is_plain_digits(total_krw) or not _is_plain_digits(cheapest_krw):
         return relevance - _MISSING_PRICE_PENALTY
     total = int(total_krw)

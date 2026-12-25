@@ -13,6 +13,8 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from api_data.offer_kind import PricePriority
+
 CURRENCY_MINOR_DECIMALS: dict[str, int] = {
     "KRW": 0,
     "JPY": 0,
@@ -499,6 +501,7 @@ class MarketComparisonEngine:
         candidates: list[CanonicalCandidate],
         constraints: PurchaseConstraints,
         *,
+        search_keyword: str = "",
         cross_border_enricher: Callable[[CanonicalCandidate], CanonicalCandidate] | None = None,
     ) -> ComparisonResult:
         cross_border_calls = 0
@@ -588,20 +591,27 @@ class MarketComparisonEngine:
                 cand.selection_reasons = sel
                 eligible.append(cand)
 
+        priority = PricePriority(search_keyword) if search_keyword and constraints.priority == "가격 우선" else None
+
+        def group(c: CanonicalCandidate) -> tuple[bool, bool]:
+            if priority is None:
+                return False, False
+            return priority.group(c.title, str(c.variant_attributes.get("model_code") or ""))
+
         # 제휴 여부·수수료율·무료배송 표현은 기본 순위에서 완전히 제외한다 (thinking.md).
         def rank_key(c: CanonicalCandidate) -> tuple:
             total = c.total_to_door_krw if c.total_to_door_krw is not None else 10**18
             arrival_ts = c.arrival_kr_to.timestamp() if c.arrival_kr_to is not None else float("inf")
             if constraints.priority == "도착일 우선":
                 return (arrival_ts, total, c.candidate_id)
-            return (total, arrival_ts, c.candidate_id)
+            return (group(c), total, arrival_ts, c.candidate_id)
 
         eligible.sort(key=rank_key)
 
         # 동률 그룹 탐지 (총액과 한국 도착 예정일이 같으면 무료배송 표현과 무관하게 동등 후보)
-        buckets: dict[tuple[int | None, str | None], list[str]] = {}
+        buckets: dict[tuple[tuple[bool, bool], int | None, str | None], list[str]] = {}
         for c in eligible:
-            key = (c.total_to_door_krw, c.arrival_kr_to.date().isoformat() if c.arrival_kr_to else None)
+            key = (group(c), c.total_to_door_krw, c.arrival_kr_to.date().isoformat() if c.arrival_kr_to else None)
             buckets.setdefault(key, []).append(c.candidate_id)
         tie_groups = [ids for ids in buckets.values() if len(ids) > 1]
 
@@ -609,9 +619,10 @@ class MarketComparisonEngine:
         tradeoffs: list[TradeoffExplanation] = []
         comparable = [c for c in (eligible + rejected) if c.total_to_door_krw is not None]
         if len(comparable) >= 2:
-            base = eligible[0] if eligible else min(comparable, key=lambda c: c.total_to_door_krw or 10**18)
+            base = eligible[0] if eligible else min(comparable, key=lambda c: (group(c), c.total_to_door_krw or 0))
+            base_group = group(base)
             for other in comparable:
-                if other.candidate_id == base.candidate_id:
+                if other.candidate_id == base.candidate_id or group(other) != base_group:
                     continue
                 diff_krw = (other.total_to_door_krw or 0) - (base.total_to_door_krw or 0)
                 diff_days: float | None = None

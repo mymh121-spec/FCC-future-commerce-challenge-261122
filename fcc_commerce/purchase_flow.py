@@ -9,18 +9,19 @@ from __future__ import annotations
 import json
 import sys
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, DecimalException
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
-from fcc_commerce.bridge import offer_dict_to_canonical
+from api_data.offer_kind import PricePriority
+from fcc_commerce.bridge import offer_dict_to_canonical, search_subtotal_krw
 from fcc_commerce.cart_session import CartSessionManager, QuoteBinding
 from fcc_commerce.cross_border import compare_overseas_payment_paths, estimate_korean_import_tax
 from fcc_commerce.kr_shipping_rules import estimate_kr_domestic_shipping
-from fcc_commerce.models import CanonicalCandidate, FulfillmentRoute, PointPolicy, to_minor_units
+from fcc_commerce.models import CURRENCY_ALIASES, CanonicalCandidate, FulfillmentRoute, PointPolicy, to_minor_units
 from fcc_commerce.nl_parser import ParsedPurchaseRequest, parse_purchase_request
 from fcc_commerce.onchain_verifier import (
     STABLECOIN_CONTRACTS,
@@ -367,21 +368,21 @@ class UnifiedPurchaseFlowService:
                 ).lower()
                 if not q_tokens or any(tok in haystack for tok in q_tokens):
                     matched.append(item)
-            raw_items = matched[:limit] if matched else [
+            raw_items = matched or [
                 it for it in catalog if mkt_upper == "ALL" or str(it.get("market", "")).upper() == mkt_upper
-            ][:limit]
+            ]
             if not matched:
                 notes.append("키워드 정확 일치 없음 — 전체 모의 상점 카탈로그 후보 표시")
 
         summaries: list[FlowOfferSummary] = []
-        for raw in raw_items[:limit]:
+        for raw in raw_items:
             cand: CanonicalCandidate = offer_dict_to_canonical(
                 raw,
                 rates_payload=self.rates,
                 requested_quantity=parsed.requested_quantity,
             )
-            price = raw.get("price") or {}
-            ship = raw.get("shipping") or {}
+            price = raw["price"] if isinstance(raw.get("price"), dict) else {}
+            ship = raw["shipping"] if isinstance(raw.get("shipping"), dict) else {}
             summaries.append(
                 FlowOfferSummary(
                     candidate_id=cand.candidate_id,
@@ -391,20 +392,21 @@ class UnifiedPurchaseFlowService:
                     title=cand.title,
                     fulfillment_route=cand.fulfillment_route.value,
                     currency=str(price.get("currency") or "KRW").upper(),
-                    item_amount=str(price.get("amount") or "0"),
-                    shipping_amount=str(ship.get("amount") or "0"),
-                    known_subtotal_krw=cand.known_subtotal_krw,
+                    item_amount=str(price.get("amount") or ""),
+                    shipping_amount=str(ship["amount"]) if ship.get("amount") is not None else "",
+                    known_subtotal_krw=search_subtotal_krw(cand),
                     verification_required=list(cand.verification_required),
                     raw_offer=raw,
                 )
             )
 
-        summaries.sort(key=lambda s: (s.known_subtotal_krw is None, s.known_subtotal_krw or 10**12))
+        priority = PricePriority(parsed.keyword)
+        summaries.sort(key=lambda s: priority.key(s.title, s.known_subtotal_krw, s.raw_offer.get("model_code") or ""))
         return FlowSearchResult(
             query_text=query_text,
             parsed_request=parsed,
             source_mode=source_mode,
-            offers=summaries,
+            offers=summaries[:limit],
             debug_notes=notes,
         )
 
@@ -441,30 +443,40 @@ class UnifiedPurchaseFlowService:
         ts = now or datetime.now(timezone.utc)
         cand = offer_dict_to_canonical(offer, rates_payload=self.rates, requested_quantity=quantity)
         fx_map = {q.base_currency.upper(): q.rate for q in cand.fx_rates}
-        for sym, entry in (self.rates.get("fiat") or {}).items():
-            if entry and entry.get("krw_per_unit") is not None:
-                fx_map.setdefault(sym.upper(), Decimal(str(entry["krw_per_unit"])))
-        for sym, entry in (self.rates.get("stablecoins") or {}).items():
-            if entry and entry.get("krw_per_unit") is not None:
-                fx_map.setdefault(sym.upper(), Decimal(str(entry["krw_per_unit"])))
+        fx_map["KRW"] = Decimal("1")
+        for alias, code in CURRENCY_ALIASES.items():
+            if code in fx_map:
+                fx_map.setdefault(alias, fx_map[code])
 
         price_obj = offer.get("price") or {}
-        currency = str(price_obj.get("currency") or "KRW").upper()
-        unit_dec = Decimal(str(price_obj.get("amount") or "0"))
-        if unit_dec <= 0 and offer.get("total_krw"):
+        if not price_obj and offer.get("total_krw"):
             currency = "KRW"
-            unit_dec = Decimal(str(offer["total_krw"]))
-        if unit_dec <= 0:
+            try:
+                unit_dec = Decimal(str(offer["total_krw"]))
+            except DecimalException as exc:
+                raise ValueError("원화 금액을 확인할 수 없습니다.") from exc
+        else:
+            if search_subtotal_krw(cand) is None:
+                raise ValueError("상품 가격이나 환율이 확인되지 않아 견적을 생성할 수 없습니다.")
+            currency = str(price_obj["currency"]).strip().upper()
+            unit_dec = Decimal(str(price_obj["amount"]))
+        if not unit_dec.is_finite() or unit_dec <= 0:
             raise ValueError("가격이 확인되지 않은 상품은 견적을 생성할 수 없습니다.")
 
-        fx_rate = Decimal("1") if currency == "KRW" else fx_map.get(currency, Decimal("1400"))
+        fx_rate = fx_map[currency]
         item_subtotal_krw = int(round(unit_dec * Decimal(quantity) * fx_rate))
 
         ship_obj = offer.get("shipping") or {}
-        ship_cur = str(ship_obj.get("currency") or currency).upper()
-        ship_dec = Decimal(str(ship_obj.get("amount") or "0"))
-        ship_fx = Decimal("1") if ship_cur == "KRW" else fx_map.get(ship_cur, fx_rate)
-        base_shipping_krw = int(round(ship_dec * ship_fx))
+        if not isinstance(ship_obj, dict):
+            raise ValueError("배송비 형식을 확인할 수 없습니다.")
+        ship_cur = str(ship_obj.get("currency") or currency).strip().upper()
+        try:
+            ship_dec = Decimal(str(ship_obj.get("amount") or "0"))
+        except DecimalException as exc:
+            raise ValueError("배송비 금액을 확인할 수 없습니다.") from exc
+        if not ship_dec.is_finite() or ship_dec < 0 or ship_cur not in fx_map:
+            raise ValueError("배송비 또는 배송비 환율을 확인할 수 없습니다.")
+        base_shipping_krw = int(round(ship_dec * fx_map[ship_cur]))
 
         # 스테이블코인 결제 레일 판별 (상품 통화가 USDC/USDT/EURC/JPYC 이거나, 명시적 스테이블코인 결제 선택 시)
         pm_lower = payment_route.strip().lower().replace("-", "_")

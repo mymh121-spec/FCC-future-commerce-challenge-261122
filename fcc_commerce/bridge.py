@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, DecimalException
 from typing import Any
 
 from fcc_commerce.models import (
@@ -17,6 +17,7 @@ from fcc_commerce.models import (
     FulfillmentRoute,
     FxRateQuote,
     VerificationStatus,
+    convert_minor_to_krw,
     to_minor_units,
 )
 from fcc_commerce.unit_normalizer import normalize_product_spec
@@ -38,17 +39,49 @@ def _rates_to_fx_quotes(rates_payload: dict[str, Any] | None) -> list[FxRateQuot
         for code, entry in group.items():
             if not isinstance(entry, dict) or not entry.get("krw_per_unit"):
                 continue
+            try:
+                rate = Decimal(str(entry["krw_per_unit"]))
+            except DecimalException:
+                continue
+            if not rate.is_finite() or rate <= 0:
+                continue
             quotes.append(
                 FxRateQuote(
                     base_currency=code,
                     quote_currency="KRW",
-                    rate=Decimal(str(entry["krw_per_unit"])),
+                    rate=rate,
                     source_ref=str(entry.get("source") or default_src),
                     rate_date=entry.get("rate_date"),
                     status=VerificationStatus.ESTIMATED,
                 )
             )
     return quotes
+
+
+def _money_minor(money: Any) -> tuple[str, int] | None:
+    if not isinstance(money, dict):
+        return None
+    currency = str(money.get("currency") or "").strip().upper()
+    if not currency or money.get("amount") in (None, ""):
+        return None
+    try:
+        amount = Decimal(str(money["amount"]))
+        if amount.is_finite() and amount >= 0:
+            return currency, to_minor_units(amount, currency)
+    except DecimalException:
+        pass
+    return None
+
+
+def search_subtotal_krw(cand: CanonicalCandidate) -> int | None:
+    """배송비만 환산된 소계는 상품의 비교가나 주문 금액으로 쓰지 않는다."""
+    fx = {q.base_currency: q for q in cand.fx_rates}
+    for cost in cand.cost_items:
+        if cost.kind == CostKind.ITEM_SUBTOTAL and cost.amount_minor is not None:
+            price, _ = convert_minor_to_krw(cost.amount_minor, cost.currency, fx)
+            if price is not None and price > 0:
+                return cand.known_subtotal_krw
+    return None
 
 
 def offer_dict_to_canonical(
@@ -96,10 +129,9 @@ def offer_dict_to_canonical(
     cost_items: list[CostItem] = []
     verification_required: list[str] = []
 
-    price = item.get("price")
-    if isinstance(price, dict) and price.get("amount") not in (None, "") and price.get("currency"):
-        cur = str(price["currency"]).upper()
-        unit_minor = to_minor_units(str(price["amount"]), cur)
+    price = _money_minor(item.get("price"))
+    if price and price[1] > 0:
+        cur, unit_minor = price
         cost_items.append(
             CostItem(
                 charge_id=f"{product_key}:item",
@@ -117,16 +149,25 @@ def offer_dict_to_canonical(
         )
     else:
         verification_required.append("판매처 표시 가격 미확인")
+        cost_items.append(
+            CostItem(
+                charge_id=f"{product_key}:item",
+                kind=CostKind.ITEM_SUBTOTAL,
+                amount_minor=None,
+                status=VerificationStatus.UNKNOWN,
+                label="판매처 표시 가격",
+            )
+        )
 
-    shipping = item.get("shipping")
+    shipping = _money_minor(item.get("shipping"))
     if route != FulfillmentRoute.DIGITAL:
-        if isinstance(shipping, dict) and shipping.get("amount") not in (None, "") and shipping.get("currency"):
-            s_cur = str(shipping["currency"]).upper()
+        if shipping:
+            s_cur, shipping_minor = shipping
             cost_items.append(
                 CostItem(
                     charge_id=f"{product_key}:ship",
                     kind=CostKind.DOMESTIC_SHIPPING if route == FulfillmentRoute.DOMESTIC else CostKind.INTL_SHIPPING,
-                    amount_minor=to_minor_units(str(shipping["amount"]), s_cur),
+                    amount_minor=shipping_minor,
                     currency=s_cur,
                     charge_stage=ChargeStage.CHECKOUT_NOW,
                     included_in_checkout=False,

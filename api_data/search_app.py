@@ -25,7 +25,7 @@ if str(_REPO_ROOT) not in sys.path:
 
 from fcc_commerce.api_client import FccApiClient  # noqa: E402
 from fcc_commerce.bias_benchmark import run_framing_bias_benchmark  # noqa: E402
-from fcc_commerce.bridge import offer_dict_to_canonical  # noqa: E402
+from fcc_commerce.bridge import offer_dict_to_canonical, search_subtotal_krw  # noqa: E402
 from fcc_commerce.browser_verifier import extract_structured_offer_from_html  # noqa: E402
 from fcc_commerce.bundle_optimizer import run_bundle_optimizer_demo  # noqa: E402
 from fcc_commerce.buyer_bridge import (  # noqa: E402
@@ -213,17 +213,16 @@ def show_product(item):
         st.caption(f"{mkt} 공식 모델 카탈로그 ({checked_on} 기준) / 판매 가격과 재고는 현지 판매처 확인")
         st.link_button("공식 모델 보기", item["url"])
         return
-    if item.get("source") == "danawa":
-        if item.get("price"):
-            st.caption(f"다나와 가격비교 / 표시가 {item['price']['amount']} {item['price']['currency']}")
-        st.link_button("다나와에서 가격과 판매처 보기", item["url"])
-        return
-    price = item.get("price")
-    amount = f"상품 표시가 {price['amount']} {price['currency']}" if price else "가격 미확인"
+    price = item.get("price") or {}
+    amount = "가격 미확인"
+    if isinstance(price, dict) and price.get("currency") and price.get("amount") not in (None, ""):
+        amount = f"상품 표시가 {price['amount']} {price['currency']}"
     if price and item.get("price_basis") == "min_variant_price":
         amount += "부터"
-    shipping = item.get("shipping")
-    freight = f"배송비 {shipping['amount']} {shipping['currency']}" if shipping else "배송비 미확인"
+    shipping = item.get("shipping") or {}
+    freight = "배송비 미확인"
+    if isinstance(shipping, dict) and shipping.get("currency") and shipping.get("amount") not in (None, ""):
+        freight = f"배송비 {shipping['amount']} {shipping['currency']}"
     details = [
         MARKETS.get(item.get("market")),
         item.get("seller"),
@@ -235,6 +234,12 @@ def show_product(item):
     if item.get("total_krw"):
         basis = "배송비 포함" if item.get("total_includes_shipping") else "배송비 제외"
         details.append(f"원화 환산 약 {int(item['total_krw']):,}원 ({basis}, 참고용)")
+    elif price and "total_krw" in item:
+        details.append("원화 비교가 미확인")
+    if item.get("source") == "danawa":
+        st.caption("다나와 가격비교 / " + " / ".join(filter(None, details)))
+        st.link_button("다나와에서 가격과 판매처 보기", item["url"])
+        return
     if item.get("merchant_tokens"):
         details.append("지원 토큰: " + ", ".join(item["merchant_tokens"]))
     if item.get("requires_forwarder_for_kr"):
@@ -384,7 +389,7 @@ def show_results(result, owner, ratings, keyword="", priority=None):
     rank_options = dict(
         ratings=ratings,
         product_key_fn=buyer_server.product_key,
-        rates=rates,
+        rates=rates or {},
         price_priority=price_first,
     )
     items = ranker.rank(result["items"], keyword, **rank_options) if keyword else result["items"]
@@ -395,18 +400,23 @@ def show_results(result, owner, ratings, keyword="", priority=None):
     if items and result["market"] in ("CN", "ALIEXPRESS"):
         st.subheader("중국 본토 출고 확인")
 
+    orderable = {}
     if items:
         with st.expander("공통 비교 요약표 (원화 환산 · 규격 · 확인 필요 항목)"):
             canon_rows = []
             for raw_item in items:
                 c = offer_dict_to_canonical(raw_item, rates_payload=rates)
+                subtotal = search_subtotal_krw(c)
+                comparison = raw_item.get("total_krw", subtotal)
+                if subtotal is not None and comparison:
+                    orderable[c.product_key] = raw_item
                 canon_rows.append(
                     {
                         "시장": c.market,
                         "판매처": c.seller,
                         "상품명": c.title[:50],
                         "배송 경로": c.fulfillment_route.value,
-                        "확인 소계(원)": c.known_subtotal_krw,
+                        "비교가(원)": int(comparison) if comparison else None,
                         "단위": f"{c.normalized_quantity} {c.normalized_unit}" if c.normalized_quantity else "-",
                         "확인 필요": "; ".join(c.verification_required[:2]),
                     }
@@ -434,7 +444,7 @@ def show_results(result, owner, ratings, keyword="", priority=None):
                             "확정 동일 건수": len(cl.confirmed_ids),
                             "확인 필요 건수": len(cl.needs_confirmation_ids),
                             "국가": ", ".join(cl.markets_covered),
-                            "최저가(원)": cl.cheapest_krw,
+                            "최저 비교가(원)": cl.cheapest_krw,
                         }
                         for cl in clusters
                     ]
@@ -455,15 +465,14 @@ def show_results(result, owner, ratings, keyword="", priority=None):
     quote_panel(items + pending, owner, result["market"])
     with st.expander("원클릭 주문 생성 · 도서산간 배송비 반영 · 일회성 승인 발급"):
         buyer_id = owner or "local-owner"
-        orderable = [it for it in items if it.get("price") or it.get("total_krw")]
         if not orderable:
             st.info("원화 환산이 가능한 확정 가격 상품이 없어 주문을 생성할 수 없습니다.")
         else:
             oc1, oc2, oc3 = st.columns([2, 1, 1])
             with oc1:
-                pick_idx = st.selectbox(
+                pick_key = st.selectbox(
                     "주문할 검색 결과 선택",
-                    range(len(orderable)),
+                    list(orderable),
                     format_func=lambda i: (
                         f"{orderable[i].get('seller', '판매처')} | "
                         f"{str(orderable[i].get('title', ''))[:42]}"
@@ -502,7 +511,7 @@ def show_results(result, owner, ratings, keyword="", priority=None):
                 try:
                     bundle = create_order_from_search_offer(
                         buyer_id=buyer_id,
-                        item=orderable[pick_idx],
+                        item=orderable[pick_key],
                         engine=_persistent_order_engine(),
                         postal_code=order_zip,
                         rates=rates,
@@ -526,7 +535,7 @@ def show_results(result, owner, ratings, keyword="", priority=None):
                 "이 후보를 '통합 E2E 구매 · 가상 결제 디버거'로 보내기",
                 key=f"btn_send_e2e_{result['market']}",
             ):
-                st.session_state["e2e_injected_offer"] = orderable[pick_idx]
+                st.session_state["e2e_injected_offer"] = orderable[pick_key]
                 st.info("상단 첫 번째 탭('통합 E2E 구매 · 가상 결제 디버거')으로 후보가 전달되었습니다.")
     feedback_form(owner, items + pending, ratings, result["market"])
     links = result.get("browser_search", {})
@@ -1321,14 +1330,16 @@ def render_unified_e2e_flow_tab(owner: str | None = None):
         st.warning("검색 결과가 없습니다.")
         return
 
+    def offer_label(index):
+        offer = s_res.offers[index]
+        price = f"약 {offer.known_subtotal_krw:,}원" if offer.known_subtotal_krw is not None else "원화 비교가 미확인"
+        amount = f"{offer.item_amount} {offer.currency}" if offer.item_amount else "가격 미확인"
+        return f"[{offer.market}] {offer.seller} | {offer.title} ({amount} / {price})"
+
     offer_idx = st.selectbox(
         "견적을 생성할 상품 후보 선택",
         range(len(s_res.offers)),
-        format_func=lambda i: (
-            f"[{s_res.offers[i].market}] {s_res.offers[i].seller} | "
-            f"{s_res.offers[i].title} ({s_res.offers[i].item_amount} {s_res.offers[i].currency} / "
-            f"약 {s_res.offers[i].known_subtotal_krw or 0:,}원)"
-        ),
+        format_func=offer_label,
         key="e2e_pick_offer",
     )
     selected_offer = s_res.offers[offer_idx]
@@ -1987,14 +1998,25 @@ def main():
             country, term, result = previous
             st.subheader(f"{MARKETS[country]} 검색 결과")
             st.text(term)
-            show_results(result, owner, ratings, keyword=term, priority=prefs.get("priority"))
+            price_first = st.toggle(
+                "가격 우선",
+                value=prefs.get("priority") == "가격 우선",
+                help="현재 검색 결과만 다시 정렬합니다. 저장한 구매 선호는 바뀌지 않습니다.",
+            )
+            if price_first:
+                st.caption(
+                    "저장한 상품 평가를 먼저 적용하고, 검색한 품목과 모델 안에서 원화 비교가가 낮은 순으로 표시합니다. "
+                    "비교가에는 확인된 배송비만 포함되며 실제 결제액과 다를 수 있습니다."
+                )
+            priority = "가격 우선" if price_first else None
+            show_results(result, owner, ratings, keyword=term, priority=priority)
             if country == "KR":
                 if st.button("같은 검색어로 해외 판매처 조회"):
                     with st.spinner("해외 판매처에서 상품을 찾고 있습니다."):
                         st.session_state.overseas_search = search("OVERSEAS", term, limit=20)
                 if overseas := st.session_state.get("overseas_search"):
                     st.subheader("해외 검색 결과")
-                    show_results(overseas, owner, ratings, keyword=term, priority=prefs.get("priority"))
+                    show_results(overseas, owner, ratings, keyword=term, priority=priority)
 
     with tab_pay:
         render_payment_and_card_tab()
