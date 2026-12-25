@@ -1,5 +1,7 @@
 # FCC (Future Commerce Challenge) 261122
 
+[실행 환경과 의존성 안내](ENVIRONMENT.md) · 필수 프로그램, 선택 기능, API 키, 설치 확인
+
 Python 3.10~3.12 가상환경에서 `python -m pip install -e ".[dev]"` 후
 `python -m pytest -q`와 `python -m fcc_commerce.cli verify-all`을 실행한다.
 배포용 휠에는 엔진, 수집기, 기준표와 가상 시나리오를 포함한다. CI는 저장소 밖에서 설치본을
