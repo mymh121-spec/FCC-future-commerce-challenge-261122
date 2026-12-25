@@ -13,7 +13,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 try:
-    from presidio_analyzer import AnalyzerEngine as _PresidioAnalyzer  # type: ignore[import-not-found]
+    from presidio_analyzer import AnalyzerEngine as _PresidioAnalyzer
 except ImportError:
     _PresidioAnalyzer = None
 

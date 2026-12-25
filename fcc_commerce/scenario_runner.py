@@ -322,8 +322,8 @@ def run_all_compliance_scenarios() -> ComplianceReport:
     )
 
     # P3-3: 국외 조회 실패 시 국내 결과 보존 + 해외 PG vs 스테이블코인 비교
-    def flaky_search(mkt: str, kw: str, limit: int = 5):
-        if mkt == "KR":
+    def flaky_search(market: str, keyword: str, limit: int = 5):
+        if market == "KR":
             return {
                 "market": "KR",
                 "items": [

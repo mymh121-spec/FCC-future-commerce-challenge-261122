@@ -7,6 +7,27 @@ on:
     branches: [main]
 
 jobs:
+  distribution:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Verify installed wheel outside the checkout
+        run: |
+          python -m pip wheel --no-deps --wheel-dir dist .
+          python -m pip install dist/*.whl
+          cd "$RUNNER_TEMP"
+          python -I -m fcc_commerce.cli verify-all
+          python -I -m fcc_commerce.cli audit-catalogs
+      - name: Build image and exercise API health check
+        run: |
+          docker build -t fcc-ci .
+          docker run --rm -d --name fcc-smoke -p 127.0.0.1:8000:8000 fcc-ci
+          trap 'docker logs fcc-smoke || true; docker stop fcc-smoke || true' EXIT
+          curl -fsS --retry 15 --retry-connrefused --retry-delay 2 http://127.0.0.1:8000/health
+
   lint-type-security-test:
     runs-on: ubuntu-latest
     strategy:

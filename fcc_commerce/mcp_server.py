@@ -74,7 +74,7 @@ def build_mcp_server(
             "한국 수입 관부가세 및 배대지 경로 계산, 통관 XML 분석 도구입니다."
         ),
     )
-    read_only = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True)
+    read_only = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True)
 
     @server.tool(
         name="parse_korean_purchase_request",
@@ -449,7 +449,7 @@ def build_mcp_server(
         db = CommerceDatabase(db_url)
         engine = OrderWorkflowEngine(db)
         pg = MockPaymentGateway()
-        write_ann = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False)
+        write_ann = ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=False)
 
         @server.tool(
             name="execute_approved_order_payment",

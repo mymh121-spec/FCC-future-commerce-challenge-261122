@@ -19,12 +19,12 @@ from pydantic import BaseModel, Field
 from fcc_commerce.nl_parser import parse_purchase_request
 
 try:
-    from faster_whisper import WhisperModel as _WhisperModel  # type: ignore[import-not-found]
+    from faster_whisper import WhisperModel as _WhisperModel
 except ImportError:
     _WhisperModel = None
 
 try:
-    from vosk import KaldiRecognizer as _KaldiRecognizer  # type: ignore[import-not-found]
+    from vosk import KaldiRecognizer as _KaldiRecognizer
     from vosk import Model as _VoskModel
 except ImportError:
     _KaldiRecognizer = None

@@ -23,7 +23,7 @@ from fcc_commerce.price_watcher import PriceWatchEngine
 from fcc_commerce.repository import CommerceDatabase, RecurringPlanRecord, ScheduledJobRecord
 
 try:
-    from apscheduler.schedulers.background import BackgroundScheduler as _BackgroundScheduler  # type: ignore[import-not-found]
+    from apscheduler.schedulers.background import BackgroundScheduler as _BackgroundScheduler
 except ImportError:
     _BackgroundScheduler = None
 

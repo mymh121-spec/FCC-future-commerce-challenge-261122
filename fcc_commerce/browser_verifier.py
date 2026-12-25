@@ -22,7 +22,7 @@ from fcc_commerce.bridge import offer_dict_to_canonical
 from fcc_commerce.models import CanonicalCandidate
 
 try:
-    from playwright.sync_api import sync_playwright as _sync_playwright  # type: ignore[import-not-found]
+    from playwright.sync_api import sync_playwright as _sync_playwright
 except ImportError:
     _sync_playwright = None
 

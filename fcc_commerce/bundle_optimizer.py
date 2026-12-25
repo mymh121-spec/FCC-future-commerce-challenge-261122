@@ -7,10 +7,12 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from pydantic import BaseModel, Field
 
 try:
-    from ortools.sat.python import cp_model as _cp_model  # type: ignore[import-not-found]
+    from ortools.sat.python import cp_model as _cp_model
 except ImportError:
     _cp_model = None
 
@@ -142,7 +144,7 @@ def _solve_with_ortools(
     if _cp_model is None:
         return None
     model = _cp_model.CpModel()
-    x: dict[tuple[str, str], object] = {}
+    x: dict[tuple[str, str], Any] = {}
     for iid in item_ids:
         vars_for_item = []
         for sid in candidates_by_item[iid]:
@@ -165,7 +167,7 @@ def _solve_with_ortools(
         model.Add(
             sub
             == sum(
-                offer_map[(iid, sid)].unit_price_krw * need_map[iid].quantity * x[(iid, sid)]  # type: ignore[operator]
+                offer_map[(iid, sid)].unit_price_krw * need_map[iid].quantity * x[(iid, sid)]
                 for iid in s_items
             )
         )
@@ -220,7 +222,7 @@ def _solve_with_ortools(
     out: dict[str, str] = {}
     for iid in item_ids:
         for sid in candidates_by_item[iid]:
-            if solver.Value(x[(iid, sid)]) == 1:  # type: ignore[arg-type]
+            if solver.Value(x[(iid, sid)]) == 1:
                 out[iid] = sid
                 break
     return out

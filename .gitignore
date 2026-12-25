@@ -5,6 +5,10 @@ __pycache__/
 .ruff_cache/
 *.sqlite3
 *.egg-info/
+/build/
+/dist/
+/.mypy_cache/
+/.coverage
 .env
 
 # 구매자 보관 영역에는 설계 문서만 추적한다.

@@ -10,14 +10,16 @@ from __future__ import annotations
 import io
 import re
 from decimal import Decimal
+from types import ModuleType
 
 from pydantic import BaseModel, Field
 
 from fcc_commerce.unit_normalizer import normalize_product_spec
 
+_PilImage: ModuleType | None
 try:
-    import pytesseract as _pytesseract  # type: ignore[import-not-found]
-    from PIL import Image as _PilImage  # type: ignore[import-not-found]
+    import pytesseract as _pytesseract
+    from PIL import Image as _PilImage
 except ImportError:
     _pytesseract = None
     _PilImage = None

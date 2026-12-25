@@ -1,5 +1,10 @@
 # FCC (Future Commerce Challenge) 261122
 
+Python 3.10~3.12 가상환경에서 `python -m pip install -e ".[dev]"` 후
+`python -m pytest -q`와 `python -m fcc_commerce.cli verify-all`을 실행한다.
+배포용 휠에는 엔진, 수집기, 기준표와 가상 시나리오를 포함한다. CI는 저장소 밖에서 설치본을
+검증하고 Docker 컨테이너의 `/health` 응답도 확인한다.
+
 이 문서는 사용자가 정한 범위 안에서 상품과 결제 경로를 고르는 구매 에이전트의 구현 설계다. 자연어 처리기는 요청을 구조화하고 결과를 설명한다. 서버는 재고·배송 기한·금액·권한을 검사하고 주문 상태를 변경한다. 입력 필드와 테스트 데이터는 [데이터 설계](DATA_SOURCES.md)에 정리했다.
 
 개발과 테스트를 위해 직접 만들거나 코드로 생성한 임시 데이터는 [pp_data 폴더](./pp_data/)에 보관한다.

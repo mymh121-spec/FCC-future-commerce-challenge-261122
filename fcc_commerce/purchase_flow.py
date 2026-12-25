@@ -430,7 +430,9 @@ class UnifiedPurchaseFlowService:
         network_gas_krw: int = 300,
         now: datetime | None = None,
     ) -> FlowQuoteResult:
-        """선택된 검색 후보에 배송지 도서산간·해외 관부가세·쿠폰·포인트·스테이블코인 비용 최적화를 적용한 견적을 생성한다."""
+        """
+        선택된 검색 후보에 배송지 도서산간·해외 관부가세·쿠폰·포인트·스테이블코인 비용 최적화를 적용한 견적을 생성한다.
+        """
         if not (len(postal_code) == 5 and postal_code.isdigit()):
             raise ValueError("한국 수령지 우편번호 5자리가 필요합니다.")
         if quantity < 1:
@@ -593,7 +595,11 @@ class UnifiedPurchaseFlowService:
             sc_rate = fx_map.get(effective_sc_symbol, fx_map.get(peg_cur, Decimal("1400")))
             fiat_peg_rate = fx_map.get(peg_cur, sc_rate)
 
-            if currency == effective_sc_symbol and ship_cur == effective_sc_symbol and final_cash_krw == (item_subtotal_krw + total_shipping_krw):
+            if (
+                currency == effective_sc_symbol
+                and ship_cur == effective_sc_symbol
+                and final_cash_krw == (item_subtotal_krw + total_shipping_krw)
+            ):
                 token_amount = unit_dec * Decimal(quantity) + ship_dec
             else:
                 q_fmt = Decimal("1") if effective_sc_symbol == "JPYC" else Decimal("0.01")

@@ -8,9 +8,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from pydantic import BaseModel, Field
-from sqlalchemy import text
+from sqlalchemy import func, select, text
 
-from fcc_commerce.repository import CommerceDatabase
+from fcc_commerce.repository import Base, CommerceDatabase
 
 CURRENT_SCHEMA_VERSION = 3
 
@@ -75,7 +75,7 @@ def check_database_health(db: CommerceDatabase) -> DatabaseHealthReport:
             ping = conn.execute(text("SELECT 1")).fetchone()
             detail = "ok" if ping and ping[0] == 1 else "ping_failed"
         for tbl in tables:
-            cnt = conn.execute(text(f"SELECT COUNT(*) FROM {tbl}")).fetchone()
+            cnt = conn.execute(select(func.count()).select_from(Base.metadata.tables[tbl])).fetchone()
             counts[tbl] = int(cnt[0]) if cnt else 0
     return DatabaseHealthReport(
         schema_version=version,

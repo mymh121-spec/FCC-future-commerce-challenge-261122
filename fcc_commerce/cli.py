@@ -124,11 +124,11 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(rep.model_dump(mode="json"), ensure_ascii=False, indent=2))
         return 0 if rep.passed else 1
     if args.command == "benchmark-models":
-        rep = run_multi_model_bias_suite()
+        model_report = run_multi_model_bias_suite()
         if args.as_json:
-            print(json.dumps(rep.model_dump(mode="json"), ensure_ascii=False, indent=2))
+            print(json.dumps(model_report.model_dump(mode="json"), ensure_ascii=False, indent=2))
         else:
-            print(render_multi_model_markdown(rep))
+            print(render_multi_model_markdown(model_report))
         return 0
     if args.command == "benchmark-perf":
         perf = run_performance_benchmark()
@@ -263,19 +263,19 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(tick.model_dump(mode="json"), ensure_ascii=False, indent=2))
             return 0 if tick.succeeded_count == 1 else 1
     if args.command == "bundle-demo":
-        res = run_bundle_optimizer_demo()
-        print(json.dumps(res.model_dump(mode="json"), ensure_ascii=False, indent=2))
+        bundle = run_bundle_optimizer_demo()
+        print(json.dumps(bundle.model_dump(mode="json"), ensure_ascii=False, indent=2))
         return 0
     if args.command == "metrics":
         print(render_prometheus_metrics(), end="")
         return 0
     if args.command == "eval-hallucination":
-        rep = run_hallucination_evalops_suite()
+        evaluation = run_hallucination_evalops_suite()
         if args.as_json:
-            print(json.dumps(rep.model_dump(mode="json"), ensure_ascii=False, indent=2))
+            print(json.dumps(evaluation.model_dump(mode="json"), ensure_ascii=False, indent=2))
         else:
-            print(render_evalops_markdown(rep))
-        grounded = next((m for m in rep.models if m.model_name == "FCC-Grounded-Agent"), None)
+            print(render_evalops_markdown(evaluation))
+        grounded = next((m for m in evaluation.models if m.model_name == "FCC-Grounded-Agent"), None)
         return 0 if (grounded and grounded.overall_passed) else 1
     if args.command == "load-bench":
         lb = run_inprocess_load_benchmark(workers=args.workers, ops_per_worker=args.ops_per_worker)
@@ -290,14 +290,14 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(est.model_dump(mode="json"), ensure_ascii=False, indent=2))
         return 0
     if args.command == "customs":
-        est = estimate_korean_import_tax(
+        tax = estimate_korean_import_tax(
             goods_and_local_usd=args.goods_usd,
             intl_shipping_usd=args.intl_shipping,
             usd_to_krw=args.usd_krw,
             dispatch_country=args.country,
             category=args.category,
         )
-        print(json.dumps(est.model_dump(mode="json"), ensure_ascii=False, indent=2))
+        print(json.dumps(tax.model_dump(mode="json"), ensure_ascii=False, indent=2))
         return 0
     if args.command == "serve-api":
         import uvicorn

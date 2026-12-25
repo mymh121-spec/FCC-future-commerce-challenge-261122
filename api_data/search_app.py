@@ -30,7 +30,6 @@ from fcc_commerce.browser_verifier import extract_structured_offer_from_html  # 
 from fcc_commerce.bundle_optimizer import run_bundle_optimizer_demo  # noqa: E402
 from fcc_commerce.buyer_bridge import (  # noqa: E402
     create_order_from_search_offer,
-    hydrate_buyer_context,
 )
 from fcc_commerce.card_benefits import (  # noqa: E402
     CardType,
@@ -884,7 +883,9 @@ def render_approval_sandbox_tab(owner: str | None = None):
             hide_index=True,
         )
         refundable = [
-            d for d in order_details if d.status in ("CONFIRMED", "PARTIALLY_REFUNDED") and d.remaining_refundable_minor > 0
+            d
+            for d in order_details
+            if d.status in ("CONFIRMED", "PARTIALLY_REFUNDED") and d.remaining_refundable_minor > 0
         ]
         if refundable:
             with st.expander("확정 주문 부분 / 전체 환불 처리 (잔여 가능액 기준)"):
@@ -918,7 +919,10 @@ def render_approval_sandbox_tab(owner: str | None = None):
                             reason=rf_reason,
                             pg=live_pg,
                         )
-                        st.success(f"환불 완료: {rec.refund_id} ({rec.amount_minor:,} {rec.currency}, partial={rec.is_partial})")
+                        st.success(
+                            f"환불 완료: {rec.refund_id} "
+                            f"({rec.amount_minor:,} {rec.currency}, partial={rec.is_partial})"
+                        )
                     except (ValueError, PermissionError) as exc:
                         st.error(f"환불 실패: {exc}")
 
@@ -1271,7 +1275,8 @@ def render_unified_e2e_flow_tab(owner: str | None = None):
     st.subheader("통합 E2E 구매 플로우 · 가상 결제 디버거")
     st.caption(
         "외부 실제 결제 없이 모의 상점(또는 라이브 검색 전달 후보)으로 "
-        "검색 → 견적/결제최적화 → 주문 → 승인 → 가상 결제(지연/3DS/거절/가격변동) → 환불·정산까지 한 화면에서 디버깅합니다."
+        "검색 → 견적/결제최적화 → 주문 → 승인 → "
+        "가상 결제(지연/3DS/거절/가격변동) → 환불·정산까지 한 화면에서 디버깅합니다."
     )
     buyer_id = owner or "local-owner"
     flow = _unified_flow_service()
@@ -1333,8 +1338,12 @@ def render_unified_e2e_flow_tab(owner: str | None = None):
     st.markdown("### 2단계. 배송지 · 관부가세 · 쿠폰/포인트 결제 최적화 견적")
     q1, q2, q3, q4 = st.columns(4)
     with q1:
-        qty = st.number_input("수량", min_value=1, max_value=10, value=s_res.parsed_request.requested_quantity, key="e2e_qty")
-        postal = st.text_input("수령지 우편번호", value="04320", max_chars=5, key="e2e_zip", help="서울 04320 / 제주 63000(+3,000원)")
+        qty = st.number_input(
+            "수량", min_value=1, max_value=10, value=s_res.parsed_request.requested_quantity, key="e2e_qty"
+        )
+        postal = st.text_input(
+            "수령지 우편번호", value="04320", max_chars=5, key="e2e_zip", help="서울 04320 / 제주 63000(+3,000원)"
+        )
     with q2:
         common_c = st.number_input("공통 쿠폰(원)", min_value=0, value=1000, step=500, key="e2e_common_c")
         extra_c = st.number_input("추가 쿠폰(포인트 배타, 원)", min_value=0, value=2000, step=500, key="e2e_extra_c")
@@ -1343,9 +1352,15 @@ def render_unified_e2e_flow_tab(owner: str | None = None):
         approved_pts = st.number_input("승인 포인트 한도(P)", min_value=0, value=3000, step=500, key="e2e_app_pts")
         actual_pts = st.number_input("실제 보유 포인트(P)", min_value=0, value=3000, step=500, key="e2e_act_pts")
         budget_default = s_res.parsed_request.budget_krw or 0
-        budget_krw = st.number_input("예산 상한(원, 0=무제한)", min_value=0, value=int(budget_default), step=1000, key="e2e_budget")
+        budget_krw = st.number_input(
+            "예산 상한(원, 0=무제한)", min_value=0, value=int(budget_default), step=1000, key="e2e_budget"
+        )
     with q4:
-        pol_map = {"보존(preserve)": PointPolicy.PRESERVE, "현금최소화(minimize_cash)": PointPolicy.MINIMIZE_CASH, "미지정": PointPolicy.UNSPECIFIED}
+        pol_map = {
+            "보존(preserve)": PointPolicy.PRESERVE,
+            "현금최소화(minimize_cash)": PointPolicy.MINIMIZE_CASH,
+            "미지정": PointPolicy.UNSPECIFIED,
+        }
         pol_label = st.selectbox("포인트 정책", list(pol_map), key="e2e_policy")
         route_options = [
             "card",
@@ -1382,10 +1397,16 @@ def render_unified_e2e_flow_tab(owner: str | None = None):
     if is_sc_quote:
         sc1, sc2, sc3 = st.columns(3)
         with sc1:
-            sc_held_val = st.number_input("보유 스테이블코인 잔고", min_value=0.0, value=0.0, step=10.0, key="e2e_sc_held")
+            sc_held_val = st.number_input(
+                "보유 스테이블코인 잔고", min_value=0.0, value=0.0, step=10.0, key="e2e_sc_held"
+            )
             sc_held = Decimal(str(sc_held_val))
         with sc2:
-            sc_topup_bps = int(st.number_input("부족분 충전 수수료(bps)", min_value=0, max_value=500, value=50, step=10, key="e2e_sc_bps"))
+            sc_topup_bps = int(
+                st.number_input(
+                    "부족분 충전 수수료(bps)", min_value=0, max_value=500, value=50, step=10, key="e2e_sc_bps"
+                )
+            )
         with sc3:
             sc_gas_krw = int(st.number_input("네트워크 가스비(원)", min_value=0, value=300, step=100, key="e2e_sc_gas"))
 
@@ -1412,7 +1433,10 @@ def render_unified_e2e_flow_tab(owner: str | None = None):
         qm2.metric("도서산간 / 관부가세", f"+{quote.remote_surcharge_krw:,}원 / {quote.estimated_import_tax_krw:,}원")
         qm3.metric("최적화 최종 현금결제", f"{quote.final_cash_krw:,}원")
         qm4.metric("사용 포인트", f"{quote.final_points_used_krw:,}P")
-        st.caption(f"배송 권역: {quote.zone_label} | 통화: {quote.currency} ({quote.final_amount_minor:,} minor) | 경로: {quote.payment_route}")
+        st.caption(
+            f"배송 권역: {quote.zone_label} | 통화: {quote.currency} ({quote.final_amount_minor:,} minor) "
+            f"| 경로: {quote.payment_route}"
+        )
 
         sc_info = quote.debug_breakdown.get("stablecoin")
         if sc_info:
@@ -1445,7 +1469,9 @@ def render_unified_e2e_flow_tab(owner: str | None = None):
                 "경로": p.label,
                 "현금(원)": p.cash_now_krw,
                 "포인트(P)": p.points_used_krw,
-                "적격": "선택" if (quote.payment_optimization.selected and p.label == quote.payment_optimization.selected.label) else ("적격" if p.eligible else "탈락: " + "; ".join(p.rejection_reasons)),
+                "적격": "선택"
+                if (quote.payment_optimization.selected and p.label == quote.payment_optimization.selected.label)
+                else ("적격" if p.eligible else "탈락: " + "; ".join(p.rejection_reasons)),
             }
             for p in (quote.payment_optimization.eligible_paths + quote.payment_optimization.rejected_paths)
         ]
@@ -1476,7 +1502,8 @@ def render_unified_e2e_flow_tab(owner: str | None = None):
         order_ids,
         index=default_idx,
         format_func=lambda oid: next(
-            f"{o.order_id} | [{o.status}] {o.title[:30]} | {o.total_krw:,}원 (잔여환불 {o.remaining_refundable_minor:,} {o.currency})"
+            f"{o.order_id} | [{o.status}] {o.title[:30]} | {o.total_krw:,}원 "
+            f"(잔여환불 {o.remaining_refundable_minor:,} {o.currency})"
             for o in all_orders
             if o.order_id == oid
         ),
@@ -1523,7 +1550,10 @@ def render_unified_e2e_flow_tab(owner: str | None = None):
         st.markdown("#### 4단계. 가상 결제 요청 (조건 변동 · 장애 시뮬레이션)")
         tok_info = tokens_map.get(picked_oid)
         if not tok_info:
-            st.warning("브라우저 새로고침으로 메모리 내 1회용 원문 토큰이 비워졌습니다. 주문을 취소하거나 새 주문을 생성하세요.")
+            st.warning(
+                "브라우저 새로고침으로 메모리 내 1회용 원문 토큰이 비워졌습니다. "
+                "주문을 취소하거나 새 주문을 생성하세요."
+            )
         else:
             p1, p2, p3 = st.columns(3)
             with p1:
@@ -1581,7 +1611,9 @@ def render_unified_e2e_flow_tab(owner: str | None = None):
                         if res.outcome.status == "CONFIRMED":
                             st.success(f"가상 결제 확정: tx={res.outcome.tx_id}")
                         else:
-                            st.warning(f"결과({res.outcome.status}): {res.outcome.prompt_korean or res.outcome.message}")
+                            st.warning(
+                                f"결과({res.outcome.status}): {res.outcome.prompt_korean or res.outcome.message}"
+                            )
                         st.rerun()
                     except (ValueError, PermissionError) as exc:
                         st.error(f"실행 차단: {exc}")
@@ -1678,8 +1710,8 @@ def render_unified_e2e_flow_tab(owner: str | None = None):
                 st.dataframe(
                     pd.DataFrame(
                         [
-                            {"#": l["id"], "액션": l["action"], "요약": l["summary"]}
-                            for l in detail.audit_logs
+                            {"#": entry["id"], "액션": entry["action"], "요약": entry["summary"]}
+                            for entry in detail.audit_logs
                         ]
                     ),
                     use_container_width=True,

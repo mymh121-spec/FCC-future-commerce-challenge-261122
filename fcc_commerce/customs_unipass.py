@@ -8,8 +8,8 @@ from __future__ import annotations
 
 import os
 from datetime import date, datetime
-from xml.etree import ElementTree
 
+from defusedxml import ElementTree
 from pydantic import BaseModel, Field
 
 from fcc_commerce.models import VerificationStatus, utc_now

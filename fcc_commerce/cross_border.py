@@ -17,6 +17,7 @@ from cachetools import TTLCache
 from pydantic import BaseModel, ConfigDict, Field
 
 from fcc_commerce.models import (
+    AvailabilityStatus,
     CanonicalCandidate,
     ChargeStage,
     CostItem,
@@ -390,7 +391,7 @@ def compare_cross_border_routes(
                 origin_country=fw.country,
                 fulfillment_route=FulfillmentRoute.CROSS_BORDER_FORWARDER,
                 route_status=VerificationStatus.SOURCE_CONFIRMED,
-                availability_status="unavailable",
+                availability_status=AvailabilityStatus.UNAVAILABLE,
                 observed_at=ts,
                 rejection_reasons=[f"판매처가 {fw.name} 배대지 주소를 거절함"],
                 verification_required=[f"{fw.name} 배대지 주소 거절됨 — 직배송 또는 다른 배대지 사용 필요"],

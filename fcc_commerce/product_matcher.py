@@ -20,7 +20,7 @@ from pydantic import BaseModel, Field
 from fcc_commerce.unit_normalizer import NormalizedSpec, normalize_product_spec, specs_compatible
 
 try:
-    from rapidfuzz import fuzz as _rapidfuzz  # type: ignore[import-not-found]
+    from rapidfuzz import fuzz as _rapidfuzz
 except ImportError:
     _rapidfuzz = None
 

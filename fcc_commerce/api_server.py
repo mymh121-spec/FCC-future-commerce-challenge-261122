@@ -81,7 +81,7 @@ from fcc_commerce.payment_optimizer import (
     PointAccountState,
     optimize_payment_paths,
 )
-from fcc_commerce.pg_adapters import MockPaymentGateway, MultiRailMockGateway
+from fcc_commerce.pg_adapters import MultiRailMockGateway
 from fcc_commerce.pii_guard import analyze_pii_entities, redact_sensitive_text
 from fcc_commerce.price_watcher import PriceWatchEngine
 from fcc_commerce.product_matcher import MatchableItem, cluster_cross_market_items

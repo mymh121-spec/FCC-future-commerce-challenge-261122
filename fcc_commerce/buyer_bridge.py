@@ -179,7 +179,9 @@ def create_order_from_search_offer(
     ttl_seconds: int = 300,
     auto_approve: bool = True,
 ) -> SearchOfferOrderBundle:
-    """실시간 검색 결과(direct_shipping dict)를 정규화해 국내 도서산간 배송비 반영 주문과 선택적 일회성 승인을 발급한다."""
+    """
+    실시간 검색 결과(direct_shipping dict)를 정규화해 국내 도서산간 배송비 반영 주문과 선택적 일회성 승인을 발급한다.
+    """
     if not (len(postal_code) == 5 and postal_code.isdigit()):
         raise ValueError("한국 수령지 우편번호 5자리가 필요합니다.")
     if quantity < 1:

@@ -1,3 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["fcc_commerce", "api_data", "reference_data", "pp_data"]
+include-package-data = false
+
+[tool.setuptools.package-data]
+api_data = ["*.json", "fetch-json.mjs"]
+reference_data = ["*.json"]
+pp_data = ["mock_scenarios.json"]
+
 [project]
 name = "fcc-future-commerce-challenge"
 version = "0.2.0"
@@ -6,6 +19,7 @@ requires-python = ">=3.10"
 dependencies = [
     "pydantic>=2.10",
     "httpx>=0.27",
+    "defusedxml>=0.7.1",
     "tenacity>=9.0",
     "cachetools>=5.5",
     "SQLAlchemy>=2.0",
